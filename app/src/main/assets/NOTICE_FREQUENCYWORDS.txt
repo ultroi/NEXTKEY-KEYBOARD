@@ -1,0 +1,9 @@
+English frequency data:
+FrequencyWords by Hermit Dave
+https://github.com/hermitdave/FrequencyWords
+
+Dataset: content/2018/en/en_50k.txt
+Based on OpenSubtitles 2018.
+Content licence: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+
+The word-frequency data is redistributed with its original attribution.
