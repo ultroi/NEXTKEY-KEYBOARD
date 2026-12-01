@@ -1,0 +1,90 @@
+﻿name: Update README Releases
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-releases:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate release table
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+
+            const releases = await github.paginate(
+              github.rest.repos.listReleases,
+              { owner, repo, per_page: 100 }
+            );
+
+            const published = releases
+              .filter(r => !r.draft)
+              .sort((a, b) =>
+                new Date(b.published_at || b.created_at) -
+                new Date(a.published_at || a.created_at)
+              );
+
+            const rows = published.map(release => {
+              const asset = release.assets.find(
+                a => a.name.toLowerCase() === 'app-release.apk'
+              );
+
+              const version = release.tag_name;
+              const type = release.prerelease ? 'Beta' : 'Stable';
+
+              const download = asset
+                ? `[⬇️ Download APK](${asset.browser_download_url})`
+                : `[View Release](${release.html_url})`;
+
+              return `| ${version} | ${type} | ${download} |`;
+            });
+
+            const table = [
+              '| Version | Type | Download |',
+              '|---|---|---|',
+              ...rows
+            ].join('\n');
+
+            const file = 'README.md';
+            const readme = fs.readFileSync(file, 'utf8');
+
+            const start = '<!-- RELEASES:START -->';
+            const end = '<!-- RELEASES:END -->';
+
+            const startIndex = readme.indexOf(start);
+            const endIndex = readme.indexOf(end);
+
+            if (startIndex === -1 || endIndex === -1 || endIndex < startIndex) {
+              throw new Error('Release markers missing from README.md');
+            }
+
+            const updated =
+              readme.slice(0, startIndex + start.length) +
+              '\n\n' + table + '\n\n' +
+              readme.slice(endIndex);
+
+            fs.writeFileSync(file, updated);
+
+      - name: Commit updated README
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+
+          if git diff --cached --quiet; then
+            echo "README already up to date"
+          else
+            git commit -m "docs: update release download links"
+            git push
+          fi

@@ -45,6 +45,20 @@ NEXKEY is an Android keyboard (IME) written in Kotlin. It is designed to work of
 - Apps can report their fields incorrectly, so not every sensitive field can be detected. Use incognito mode when in doubt.
 - The keyboard code makes no network requests.
 
+## 📥 Download NEXKEY
+
+[![Latest Release](https://img.shields.io/github/v/release/ultroi/NEXTKEY-KEYBOARD?include_prereleases)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest)
+
+[![Download APK](https://img.shields.io/badge/Download-Latest%20APK-purple?style=for-the-badge&logo=android)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest/download/app-release.apk)
+
+### All Versions
+
+<!-- RELEASES:START -->
+
+_Releases will automatically appear here._
+
+<!-- RELEASES:END -->
+
 ## Build and install
 
 You need Android Studio (or the Android SDK with a compatible JDK), and a phone with USB debugging enabled.
