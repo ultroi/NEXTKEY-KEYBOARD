@@ -47,7 +47,7 @@ NEXKEY is an Android keyboard (IME) written in Kotlin. It is designed to work of
 
 ## ðŸ“¥ Download NEXKEY
 
-[![Latest Release](https://img.shields.io/github/v/release/ultroi/NEXTKEY-KEYBOARD?include_prereleases)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/tag/ultroi/NEXTKEY-KEYBOARD?include_prereleases)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest)
 
 [![Download APK](https://img.shields.io/badge/Download-Latest%20APK-purple?style=for-the-badge&logo=android)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/download/v1.0.0-beta/app-release.apk)
 
