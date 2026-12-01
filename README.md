@@ -1,4 +1,4 @@
-# NEXKEY
+﻿# NEXKEY
 
 **Private. Offline. Yours.**
 
@@ -39,17 +39,17 @@ NEXKEY is an Android keyboard (IME) written in Kotlin. It is designed to work of
 ## Privacy
 
 - Password fields and fields that request no personalized learning switch to private mode: no suggestions, learning, glide typing or clipboard history.
-- Incognito mode (🕶) turns on the same protection manually.
+- Incognito mode (ðŸ•¶) turns on the same protection manually.
 - Learned words and clipboard history are encrypted with AES-GCM using an Android Keystore key. This needs Android 6.0 or later.
 - Recent emojis and settings are stored in the app's private preferences without extra encryption.
 - Apps can report their fields incorrectly, so not every sensitive field can be detected. Use incognito mode when in doubt.
 - The keyboard code makes no network requests.
 
-## 📥 Download NEXKEY
+## ðŸ“¥ Download NEXKEY
 
 [![Latest Release](https://img.shields.io/github/v/release/ultroi/NEXTKEY-KEYBOARD?include_prereleases)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest)
 
-[![Download APK](https://img.shields.io/badge/Download-Latest%20APK-purple?style=for-the-badge&logo=android)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest/download/app-release.apk)
+[![Download APK](https://img.shields.io/badge/Download-Latest%20APK-purple?style=for-the-badge&logo=android)](https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/download/v1.0.0-beta/app-release.apk)
 
 ### All Versions
 
@@ -80,34 +80,34 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 | Button | Action |
 |---|---|
-| ⚙ | Quick settings |
-| 🕶 | Incognito on or off |
-| 📋 | Clipboard |
-| ↕ | Resize: drag the handle or use − and +, then tap **Done** |
+| âš™ | Quick settings |
+| ðŸ•¶ | Incognito on or off |
+| ðŸ“‹ | Clipboard |
+| â†• | Resize: drag the handle or use âˆ’ and +, then tap **Done** |
 
 ## Project structure
 
 ```text
 app/src/main/
-├── AndroidManifest.xml
-├── assets/
-│   ├── dictionary_en.txt
-│   └── NOTICE_FREQUENCYWORDS.txt
-└── kotlin/com/nexkey/app/
-    ├── MainActivity.kt
-    ├── Navigation.kt
-    ├── NavigationKeys.kt
-    ├── keyboard/
-    │   ├── NextkeyIme.kt       Keyboard service, layouts, touch (class NexkeyIme)
-    │   ├── KeyView.kt          Key drawing
-    │   ├── KeyboardPrefs.kt    Themes and settings
-    │   ├── PrivacyManager.kt   Private field and incognito rules
-    │   ├── SecureStore.kt      Encryption
-    │   ├── ClipboardStore.kt   Clipboard history
-    │   └── TypingEngine.kt     Suggestions, correction, glide
-    └── ui/
-        ├── main/               App screen
-        └── theme/              Compose theme
+â”œâ”€â”€ AndroidManifest.xml
+â”œâ”€â”€ assets/
+â”‚   â”œâ”€â”€ dictionary_en.txt
+â”‚   â””â”€â”€ NOTICE_FREQUENCYWORDS.txt
+â””â”€â”€ kotlin/com/nexkey/app/
+    â”œâ”€â”€ MainActivity.kt
+    â”œâ”€â”€ Navigation.kt
+    â”œâ”€â”€ NavigationKeys.kt
+    â”œâ”€â”€ keyboard/
+    â”‚   â”œâ”€â”€ NextkeyIme.kt       Keyboard service, layouts, touch (class NexkeyIme)
+    â”‚   â”œâ”€â”€ KeyView.kt          Key drawing
+    â”‚   â”œâ”€â”€ KeyboardPrefs.kt    Themes and settings
+    â”‚   â”œâ”€â”€ PrivacyManager.kt   Private field and incognito rules
+    â”‚   â”œâ”€â”€ SecureStore.kt      Encryption
+    â”‚   â”œâ”€â”€ ClipboardStore.kt   Clipboard history
+    â”‚   â””â”€â”€ TypingEngine.kt     Suggestions, correction, glide
+    â””â”€â”€ ui/
+        â”œâ”€â”€ main/               App screen
+        â””â”€â”€ theme/              Compose theme
 ```
 
 ## Dictionary format
@@ -154,3 +154,4 @@ hello 123456
 - **Dataset:** `content/2018/en/en_50k.txt`
 - **Based on:** OpenSubtitles 2018
 - **Content license:** [Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](https://creativecommons.org/licenses/by-sa/4.0/)
+
