@@ -1,22 +1,13 @@
 ﻿<div align="center">
 
-<img src="nexkey_logo.png" alt="NEXKEY Logo" width="110" />
-
 <h1>NEXKEY</h1>
+
+<img src="assets/nexkey_logo.png" alt="NEXKEY Logo" width="110" />
 
 <p><strong>Private. Offline. Yours.</strong></p>
 
 <p>
   An offline Android keyboard (IME) built with Kotlin — no accounts, no cloud sync, no network calls.
-</p>
-
-<p>
-  <a href="https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/download/v1.0.0-beta/app-release.apk">
-    <img src="https://img.shields.io/badge/Download-Latest%20APK-0B2545?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" />
-  </a>
-  <a href="https://github.com/ultroi/NEXTKEY-KEYBOARD/releases/latest">
-    <img src="https://img.shields.io/github/v/tag/ultroi/NEXTKEY-KEYBOARD?include_prereleases&label=Release&style=for-the-badge&color=1E293B" alt="Latest Release" />
-  </a>
 </p>
 
 <p>
@@ -83,24 +74,6 @@
     </td>
   </tr>
 </table>
-
-### Typing Assistance
-- Word suggestions and next-word prediction
-- Auto-correction with instant backspace undo
-- Basic glide (swipe) typing
-- Optional on-device learning for your personal vocabulary
-
-### Customization
-- **5 Themes:** Purple, AMOLED, Light, Ocean, Sunset
-- **Flexible Sizing:** 3 preset key sizes plus live height scaling from `70%` to `140%`
-- Optional haptic feedback (vibration) and keypress sound
-- Categorized emoji picker with recent emojis
-
-### Clipboard
-- **Disabled by default** — opt in only if you need it
-- Encrypted history with pin, delete, and clear-all controls
-- Configurable auto-expiry: `1 hour`, `1 day`, or `7 days` (pinned clips do not expire)
-- Configurable history cap: `10`, `20`, or `40` clips
 
 ---
 
