@@ -1,8 +1,8 @@
 ﻿<div align="center">
 
-<h1>NEXKEY</h1>
+<img src="nexkey_logo.png" alt="NEXKEY Logo" width="110" />
 
-<img src="assets/nexkey_logo.png" alt="NEXKEY Logo" width="110" />
+<h1>NEXKEY</h1>
 
 <p><strong>Private. Offline. Yours.</strong></p>
 
