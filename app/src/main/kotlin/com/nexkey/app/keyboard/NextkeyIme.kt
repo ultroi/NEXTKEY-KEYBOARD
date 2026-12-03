@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -25,6 +26,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
@@ -116,6 +118,8 @@ class NexkeyIme : InputMethodService() {
     private val glidePoints = mutableListOf<Float>()
     private var trailView: GlideTrailView? = null
     private var clipListening = false
+    /** Selection state only; never read selected text in private/password fields. */
+    private var selectionActive = false
 
     // A copied clip briefly replaces the NEXKEY title in the centre toolbar slot.
     // The clip itself is still persisted by ClipboardStore when history is enabled.
@@ -279,6 +283,7 @@ class NexkeyIme : InputMethodService() {
             clips.forget()
         }
         updateClipListener()
+        selectionActive = false
 
         val inputType = info?.inputType ?: 0
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
@@ -330,8 +335,9 @@ class NexkeyIme : InputMethodService() {
         super.onUpdateSelection(
             oldSelStart, oldSelEnd, newSelStart, newSelEnd,
             candidatesStart, candidatesEnd)
+        selectionActive = newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd
         // Abhi-abhi haath se dabaya shift na hate.
-        if (SystemClock.uptimeMillis() - lastShiftTap > 300) updateAutoCap()
+        if (SystemClock.uptimeMillis() - lastShiftTap > 300 && !hasSelection()) updateAutoCap()
         scheduleSuggestions()
     }
 
@@ -820,9 +826,19 @@ class NexkeyIme : InputMethodService() {
         if (!canGlide()) return
         val connection = currentInputConnection ?: return
 
-        // Abhi kuch likha hua word ho to uske baad space aayega; context usi hisaab se.
+        // Selected text aur word ke beech cursor hone par swipe ko commit na karo.
+        // Isse WhatsApp/Telegram/Instagram jaise editors mein existing text corrupt nahi hota.
+        if (hasSelection()) return
         val text = textBefore()
-        val needsSpace = currentWord(text).isNotEmpty()
+        val after = textAfter()
+        val cursorInsideWord = text.lastOrNull()?.let(::isWordChar) == true &&
+            after.firstOrNull()?.let(::isWordChar) == true
+        if (cursorInsideWord) return
+
+        // Agar cursor kisi word ke end par hai to naye swiped word se pehle space lagao.
+        val needsSpace = text.lastOrNull()?.let(::isWordChar) == true
+        val tokenPrefix = text.dropLastWhile(::isWordChar).lastOrNull()
+        if (tokenPrefix == '@' || tokenPrefix == '#') return
         val (previous, older) = if (canAssist()) {
             context(if (needsSpace) "$text " else text)
         } else {
@@ -844,12 +860,18 @@ class NexkeyIme : InputMethodService() {
             1 -> word.replaceFirstChar { it.uppercase() }
             else -> word
         }
-        connection.beginBatchEdit()
+        runCatching { connection.beginBatchEdit() }
         // Pehle se likha word delete nahi hota, bas space lagta hai.
-        if (needsSpace) connection.commitText(" ", 1)
+        if (needsSpace && !commitToEditor(connection, " ")) {
+            runCatching { connection.endBatchEdit() }
+            return
+        }
         val before = textBefore()
-        connection.commitText("$output ", 1)
-        connection.endBatchEdit()
+        if (!commitToEditor(connection, "$output ")) {
+            runCatching { connection.endBatchEdit() }
+            return
+        }
+        runCatching { connection.endBatchEdit() }
         learn(output, before)
 
         lastCorrection = null
@@ -994,11 +1016,16 @@ class NexkeyIme : InputMethodService() {
     private fun commitText(value: String) {
         val connection = currentInputConnection ?: return
         lastSpaceTap = 0L
-        connection.beginBatchEdit()
-        val correction =
-            if (value in listOf(".", ",", "!", "?", ";", ":")) finishWord() else null
-        connection.commitText(value, 1)
-        connection.endBatchEdit()
+        runCatching { connection.beginBatchEdit() }
+        val selectionPresent = hasSelection()
+        val correction = if (!selectionPresent && value in listOf(".", ",", "!", "?", ";", ":")) {
+            finishWord()
+        } else {
+            null
+        }
+        val committed = commitToEditor(connection, value)
+        runCatching { connection.endBatchEdit() }
+        if (!committed) return
         // Punctuation se hui correction par bhi backspace original word wapas laye.
         lastCorrection = correction?.copy(suffix = value)
         if (shiftMode == 1) shiftMode = 0
@@ -1009,6 +1036,7 @@ class NexkeyIme : InputMethodService() {
     private fun finishWord(): Correction? {
         if (!canAssist()) return null
         val connection = currentInputConnection ?: return null
+        if (hasSelection()) return null
         val before = textBefore()
         val word = currentWord(before)
         if (word.isEmpty()) return null
@@ -1021,16 +1049,22 @@ class NexkeyIme : InputMethodService() {
             autocorrectOptOutWord = null
         }
 
-        val fixed = if (prefs.autocorrect && !keepOriginal) {
+        val tokenPrefix = before.dropLast(word.length).lastOrNull()
+        val isMentionOrHashtag = tokenPrefix == '@' || tokenPrefix == '#'
+        val fixed = if (prefs.autocorrect && canAutoCorrect() && !keepOriginal &&
+            !isMentionOrHashtag
+        ) {
             engine.correction(word)
         } else {
             null
         }
         if (fixed != null) {
-            connection.deleteSurroundingText(word.length, 0)
-            connection.commitText(fixed, 1)
+            val deleted = runCatching {
+                connection.deleteSurroundingText(word.length, 0)
+            }.getOrDefault(false)
+            if (!deleted || !commitToEditor(connection, fixed)) return null
         }
-        learn(fixed ?: word, before.dropLast(word.length))
+        if (!isMentionOrHashtag) learn(fixed ?: word, before.dropLast(word.length))
         return fixed?.let { Correction(word, it) }
     }
 
@@ -1038,25 +1072,23 @@ class NexkeyIme : InputMethodService() {
         val connection = currentInputConnection ?: return
         val now = SystemClock.uptimeMillis()
         val doubleTap = now - lastSpaceTap < 500 && canAssist()
-        val before = if (doubleTap) {
-            connection.getTextBeforeCursor(2, 0)?.toString().orEmpty()
-        } else {
-            ""
-        }
+        val before = if (doubleTap) readTextBefore(connection, 2) else ""
 
-        connection.beginBatchEdit()
-        if (before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()) {
-            connection.deleteSurroundingText(1, 0)
-            connection.commitText(". ", 1)
+        runCatching { connection.beginBatchEdit() }
+        if (before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit() &&
+            runCatching { connection.deleteSurroundingText(1, 0) }.getOrDefault(false) &&
+            commitToEditor(connection, ". ")
+        ) {
             lastSpaceTap = 0L
             lastCorrection = null
         } else {
             val correction = finishWord()
-            connection.commitText(" ", 1)
-            lastCorrection = correction
-            lastSpaceTap = now
+            if (commitToEditor(connection, " ")) {
+                lastCorrection = correction
+                lastSpaceTap = now
+            }
         }
-        connection.endBatchEdit()
+        runCatching { connection.endBatchEdit() }
         afterTyping()
     }
 
@@ -1066,30 +1098,109 @@ class NexkeyIme : InputMethodService() {
         val correction = lastCorrection
         lastCorrection = null
 
-        // Autocorrect ke turant baad backspace = original word wapas
+        // Selected text ko pehle delete karo; warna cursor ke pehle ka text mat chhedo.
+        if (hasSelection()) {
+            if (!commitToEditor(connection, "")) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+            autocorrectOptOutWord = null
+            afterTyping()
+            return
+        }
+
+        // Autocorrect ke turant baad backspace original word wapas laata hai.
         if (correction != null && !isPrivate()) {
             val expected = correction.replaced + correction.suffix
-            if (connection.getTextBeforeCursor(expected.length, 0)?.toString() == expected &&
-                connection.getSelectedText(0).isNullOrEmpty()
-            ) {
-                connection.beginBatchEdit()
-                connection.deleteSurroundingText(expected.length, 0)
-                connection.commitText(correction.original, 1)
-                connection.endBatchEdit()
-                autocorrectOptOutWord = correction.original
-                afterTyping()
-                return
+            if (readTextBefore(connection, expected.length) == expected) {
+                val restored = runCatching {
+                    connection.deleteSurroundingText(expected.length, 0)
+                }.getOrDefault(false) && commitToEditor(connection, correction.original)
+                if (restored) {
+                    autocorrectOptOutWord = correction.original
+                    afterTyping()
+                    return
+                }
             }
         }
 
-        if (autocorrectOptOutWord != null) {
+        if (!isPrivate() && autocorrectOptOutWord != null) {
             val beforeDelete = textBefore()
             if (beforeDelete.lastOrNull()?.let(::isWordChar) == true) {
                 autocorrectOptOutWord = null
             }
         }
-        sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+
+        // Private/password fields never expose text to NEXKEY; use the editor's key path.
+        if (isPrivate()) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            afterTyping()
+            return
+        }
+
+        // Android 7+ code-point delete se surrogate pairs safe rehte hain.
+        // Multi-code-point emoji (skin tone, family, flags, keycaps) ko ek hi baar hatao.
+        val before = readTextBefore(connection, 64)
+        if (before.isNotEmpty()) {
+            val (codePoints, utf16Units) = previousGraphemeDeleteLength(before)
+            val deleted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching {
+                    connection.deleteSurroundingTextInCodePoints(codePoints, 0)
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (!deleted) {
+                val fallback = runCatching {
+                    connection.deleteSurroundingText(utf16Units, 0)
+                }.getOrDefault(false)
+                if (!fallback) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+        } else {
+            // Kuch custom social-app editors text query expose nahi karte.
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+        }
         afterTyping()
+    }
+
+    /** Returns (code-point count, UTF-16 unit count) for the previous grapheme cluster. */
+    private fun previousGraphemeDeleteLength(text: String): Pair<Int, Int> {
+        if (text.isEmpty()) return 1 to 1
+        var index = text.length
+        var current = Character.codePointBefore(text, index)
+        index -= Character.charCount(current)
+        var count = 1
+        var regionalCount = if (isRegionalIndicator(current)) 1 else 0
+
+        while (index > 0) {
+            val previous = Character.codePointBefore(text, index)
+            val includePrevious = when {
+                isGraphemeExtender(current) -> true
+                current == 0x200D -> true // ZWJ ke pehle wala emoji
+                previous == 0x200D -> true // ZWJ aur usse juda agla emoji
+                isRegionalIndicator(current) && isRegionalIndicator(previous) &&
+                    regionalCount % 2 == 1 -> true
+                else -> false
+            }
+            if (!includePrevious) break
+            index -= Character.charCount(previous)
+            count++
+            if (isRegionalIndicator(previous)) regionalCount++ else if (previous != 0x200D) regionalCount = 0
+            current = previous
+        }
+        return count to (text.length - index)
+    }
+
+    private fun isRegionalIndicator(codePoint: Int): Boolean =
+        codePoint in 0x1F1E6..0x1F1FF
+
+    private fun isGraphemeExtender(codePoint: Int): Boolean {
+        val kind = Character.getType(codePoint)
+        return kind == Character.NON_SPACING_MARK.toInt() ||
+            kind == Character.COMBINING_SPACING_MARK.toInt() ||
+            kind == Character.ENCLOSING_MARK.toInt() ||
+            codePoint == 0xFE0E || codePoint == 0xFE0F ||
+            codePoint in 0x1F3FB..0x1F3FF ||
+            codePoint in 0xE0020..0xE007F
     }
 
     private fun deleteWord() {
@@ -1100,14 +1211,28 @@ class NexkeyIme : InputMethodService() {
         val connection = currentInputConnection ?: return
         lastCorrection = null
         autocorrectOptOutWord = null
-        if (!connection.getSelectedText(0).isNullOrEmpty()) {
-            connection.commitText("", 1)
+        if (hasSelection()) {
+            if (!commitToEditor(connection, "")) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+            afterTyping()
             return
         }
-        val before = connection.getTextBeforeCursor(200, 0)?.toString() ?: return
+        val before = readTextBefore(connection, 200)
+        if (before.isEmpty()) {
+            // Custom editors may not expose surrounding text; keep backspace usable.
+            deleteOne()
+            return
+        }
         val boundary = before.trimEnd().indexOfLast { it.isWhitespace() }
         val count = before.length - boundary - 1
-        if (count > 0) connection.deleteSurroundingText(count, 0)
+        if (count > 0) {
+            val deleted = runCatching { connection.deleteSurroundingText(count, 0) }
+                .getOrDefault(false)
+            if (!deleted) repeat(count.coerceAtMost(200)) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+        }
         afterTyping()
     }
 
@@ -1115,14 +1240,41 @@ class NexkeyIme : InputMethodService() {
         val connection = currentInputConnection ?: return
         lastCorrection = null
         val correction = finishWord()
+        val info = currentInputEditorInfo
+        val noEnterAction = currentLayout != Layout.NUMERIC && info?.let {
+            (it.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        } == true
         val action = enterAction()
-        if (action != EditorInfo.IME_ACTION_NONE) {
-            connection.performEditorAction(action)
+
+        val actionSent = if (noEnterAction) {
+            false
         } else {
-            sendKeyChar('\n')
-            lastCorrection = correction?.copy(suffix = "\n")
+            runCatching {
+                when {
+                    info != null && info.actionLabel != null && info.actionId != 0 ->
+                        connection.performEditorAction(info.actionId)
+                    action != EditorInfo.IME_ACTION_NONE ->
+                        connection.performEditorAction(action)
+                    else -> sendDefaultEditorAction(true)
+                }
+            }.getOrDefault(false)
+        }
+
+        // Newline sirf multiline editor ko bhejo. Single-line social fields mein
+        // unsupported action ko newline se replace karna aksar no-op/galat behavior deta hai.
+        if (!actionSent && isMultiLineTextField(info)) {
+            if (commitToEditor(connection, "\n")) {
+                lastCorrection = correction?.copy(suffix = "\n")
+            }
         }
         afterTyping()
+    }
+
+    private fun isMultiLineTextField(info: EditorInfo?): Boolean {
+        if (info == null) return false
+        val type = info.inputType
+        return type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+            type and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
     }
 
     private fun enterAction(): Int {
@@ -1145,12 +1297,20 @@ class NexkeyIme : InputMethodService() {
         }
     }
 
-    private fun enterLabel(): String = when (enterAction()) {
-        EditorInfo.IME_ACTION_SEARCH -> "🔍"
-        EditorInfo.IME_ACTION_SEND -> "➤"
-        EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_NEXT -> "→"
-        EditorInfo.IME_ACTION_DONE -> "✓"
-        else -> "↵"
+    private fun enterLabel(): String {
+        val info = currentInputEditorInfo
+        if (info?.imeOptions?.and(EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0) {
+            val custom = info?.actionLabel?.toString()?.trim().orEmpty()
+            if (custom.isNotEmpty() && info != null && info.actionId != 0) return custom.take(7)
+        }
+        return when (enterAction()) {
+            EditorInfo.IME_ACTION_SEARCH -> "🔍"
+            EditorInfo.IME_ACTION_SEND -> "➤"
+            EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_NEXT -> "→"
+            EditorInfo.IME_ACTION_PREVIOUS -> "←"
+            EditorInfo.IME_ACTION_DONE -> "✓"
+            else -> "↵"
+        }
     }
 
     // --------------------------------------------------
@@ -1161,13 +1321,52 @@ class NexkeyIme : InputMethodService() {
 
     private fun canAssist() = privacy.allowsAssistance(currentInputEditorInfo)
 
+    private fun canAutoCorrect() = privacy.allowsAutoCorrect(currentInputEditorInfo)
+
     private fun canGlide() = privacy.allowsGlide(currentInputEditorInfo)
 
-    private fun textBefore(): String =
-        currentInputConnection?.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+    private fun readTextBefore(connection: InputConnection?, length: Int): String =
+        runCatching { connection?.getTextBeforeCursor(length, 0)?.toString() }
+            .getOrNull().orEmpty()
 
-    private fun textAfter(): String =
-        currentInputConnection?.getTextAfterCursor(40, 0)?.toString().orEmpty()
+    private fun readTextAfter(connection: InputConnection?, length: Int): String =
+        runCatching { connection?.getTextAfterCursor(length, 0)?.toString() }
+            .getOrNull().orEmpty()
+
+    private fun hasSelection(): Boolean {
+        if (selectionActive) return true
+        // PrivacyManager blocks this query in password/incognito/no-learning fields.
+        return !isPrivate() && runCatching {
+            currentInputConnection?.getSelectedText(0)?.isNotEmpty() == true
+        }.getOrDefault(false)
+    }
+
+    private fun textBefore(): String = readTextBefore(currentInputConnection, 100)
+
+    private fun textAfter(): String = readTextAfter(currentInputConnection, 40)
+
+    /** InputConnection implementations vary between apps; fall back to key events for ASCII. */
+    private fun commitToEditor(
+        connection: InputConnection,
+        value: String,
+        newCursorPosition: Int = 1
+    ): Boolean {
+        val committed = runCatching {
+            connection.commitText(value, newCursorPosition)
+        }.getOrDefault(false)
+        if (committed) {
+            selectionActive = false
+            return true
+        }
+        if (value.isNotEmpty() && value.all {
+                it.code in 0x20..0x7E || it == '\n' || it == '\t'
+            }) {
+            value.forEach { sendKeyChar(it) }
+            selectionActive = false
+            return true
+        }
+        return false
+    }
 
     private fun isWordChar(c: Char) = c.isLetter() || c == '\''
 
@@ -1212,12 +1411,18 @@ class NexkeyIme : InputMethodService() {
             }
         }
 
-        val words = if (private || !prefs.suggestions || !canAssist()) {
+        val before = if (!private) textBefore() else ""
+        val word = currentWord(before)
+        val tokenPrefix = before.dropLast(word.length).lastOrNull()
+        val isMentionOrHashtag = tokenPrefix == '@' || tokenPrefix == '#'
+        val hasSelection = !private && hasSelection()
+        val words = if (private || hasSelection || isMentionOrHashtag ||
+            !prefs.suggestions || !canAssist()
+        ) {
             emptyList()
         } else {
-            val before = textBefore()
             val (previous, older) = context(before)
-            engine.suggest(currentWord(before), previous, older)
+            engine.suggest(word, previous, older)
         }
 
         status.text = when {
@@ -1255,19 +1460,30 @@ class NexkeyIme : InputMethodService() {
     private fun applySuggestion(candidate: String) {
         if (candidate.isEmpty() || !canAssist()) return
         val connection = currentInputConnection ?: return
+        if (hasSelection()) {
+            if (commitToEditor(connection, candidate)) {
+                lastCorrection = null
+                autocorrectOptOutWord = null
+                afterTyping()
+            }
+            return
+        }
         val before = textBefore()
         val word = currentWord(before)
-        // Cursor word ke beech mein ho to poora word badalna hai, sirf aadha nahi.
+        // Cursor word ke beech ho to poora word badalna hai, sirf aadha nahi.
         val after = textAfter()
         val tail = after.takeWhile { isWordChar(it) }
         val next = after.getOrNull(tail.length)
         val needsSpace = next == null || next.isLetterOrDigit()
-        connection.beginBatchEdit()
-        if (word.isNotEmpty() || tail.isNotEmpty()) {
-            connection.deleteSurroundingText(word.length, tail.length)
-        }
-        connection.commitText(if (needsSpace) "$candidate " else candidate, 1)
-        connection.endBatchEdit()
+        runCatching { connection.beginBatchEdit() }
+        val deleted = if (word.isNotEmpty() || tail.isNotEmpty()) {
+            runCatching { connection.deleteSurroundingText(word.length, tail.length) }
+                .getOrDefault(false)
+        } else true
+        val committed = deleted && commitToEditor(connection,
+            if (needsSpace) "$candidate " else candidate)
+        runCatching { connection.endBatchEdit() }
+        if (!committed) return
         learn(candidate, before.dropLast(word.length))
         lastCorrection = null
         autocorrectOptOutWord = null
@@ -1278,7 +1494,9 @@ class NexkeyIme : InputMethodService() {
         // Private field mein text nahi padhte.
         if (shiftMode == 2 || isPrivate()) return
         val info = currentInputEditorInfo ?: return
-        val caps = currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0
+        val caps = runCatching {
+            currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0
+        }.getOrDefault(0)
         shiftMode = if (caps != 0) 1 else 0
         updateShiftViews()
     }
@@ -1374,7 +1592,8 @@ class NexkeyIme : InputMethodService() {
             .split(" ").filter { it.isNotEmpty() }
 
     private fun commitEmoji(emoji: String) {
-        currentInputConnection?.commitText(emoji, 1)
+        val connection = currentInputConnection ?: return
+        if (!commitToEditor(connection, emoji)) return
         lastCorrection = null
         if (!isPrivate()) {
             val recent = (listOf(emoji) + recentEmojis()).distinct().take(24)
@@ -1638,10 +1857,12 @@ class NexkeyIme : InputMethodService() {
 
         val preview = cell(entry.text.replace('\n', ' '), theme.text) {
             if (!isPrivate()) {
-                currentInputConnection?.commitText(entry.text, 1)
-                lastCorrection = null
-                switchTo(Layout.LETTERS)
-                afterTyping()
+                val connection = currentInputConnection
+                if (connection != null && commitToEditor(connection, entry.text)) {
+                    lastCorrection = null
+                    switchTo(Layout.LETTERS)
+                    afterTyping()
+                }
             }
         }
         preview.textSize = 13f

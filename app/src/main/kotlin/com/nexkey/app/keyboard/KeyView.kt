@@ -30,11 +30,16 @@ class KeyView(
         set(value) {
             if (field == value) return
             field = value
-            contentDescription = value
+            contentDescription = if (value == "NEXKEY") "Space" else value
             invalidate()
         }
 
     var hint: String? = null
+
+    init {
+        isFocusable = true
+        isClickable = true
+    }
 
     /** Dusri row ke kinaare wali keys ke liye extra khali hissa (0..1). */
     var startFraction = 0f
