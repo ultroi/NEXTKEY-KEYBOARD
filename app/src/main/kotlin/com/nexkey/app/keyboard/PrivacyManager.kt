@@ -31,12 +31,23 @@ class PrivacyManager {
             info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
     }
 
-    /** Suggestions, autocorrect, glide aur learning ke liye. */
+    /** Suggestions, autocorrect aur learning ke liye. */
     fun allowsAssistance(info: EditorInfo?): Boolean {
         if (info == null || isPrivate(info)) return false
         val type = info.inputType
         if (type and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return false
         if (type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0) return false
+        val variation = type and InputType.TYPE_MASK_VARIATION
+        return variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_URI
+    }
+
+    /** Glide typing ke liye: Instagram jaise NO_SUGGESTIONS fields allow karta hai, passwords/incognito block rakhta hai. */
+    fun allowsGlide(info: EditorInfo?): Boolean {
+        if (info == null || isPrivate(info)) return false
+        val type = info.inputType
+        if (type and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return false
         val variation = type and InputType.TYPE_MASK_VARIATION
         return variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
             variation != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS &&

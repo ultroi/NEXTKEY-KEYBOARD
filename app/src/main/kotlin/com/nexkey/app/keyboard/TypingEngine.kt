@@ -2,6 +2,8 @@ package com.nexkey.app.keyboard
 
 import java.io.BufferedReader
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.ln
 
 /**
@@ -31,7 +33,14 @@ class TypingEngine {
     private var swipeWords = ArrayList<String>()
 
     private val topWordsPerPrefix = 16
-    private val maxContexts = 3000
+
+    // Memory aur export ki limits ek hi hain, taaki restart par kuch na khoye.
+    private val maxContexts = 1000
+    private val maxWordsPerContext = 5
+    private val maxLearnedWords = 2000
+
+    // Har keystroke par chalne wali correction search ka chhota budget.
+    private val suggestionNodeBudget = 3000
 
     private val fixes = mapOf(
         "teh" to "the",
@@ -128,65 +137,65 @@ class TypingEngine {
         swipeWords = ArrayList(sortedWords)
     }
 
+    /** Is node ke topWords mein word daalta hai agar wo top-N mein aata hai. */
+    private fun offer(node: TrieNode, word: String) {
+        if (word in node.topWords) return
+        if (node.topWords.size < topWordsPerPrefix) {
+            node.topWords.add(word)
+        } else {
+            val lowest = node.topWords.last()
+            if (score(word) <= score(lowest)) return
+            node.topWords.removeAt(node.topWords.lastIndex)
+            node.topWords.add(word)
+        }
+        node.topWords.sortByDescending { score(it) }
+    }
+
     private fun insertIntoTrie(word: String) {
         var node = root
+        // Root bhi: khali prefix par common words ka fallback yahin se aata hai.
+        offer(node, word)
 
         for (char in word) {
             node = node.children.getOrPut(char) { TrieNode() }
-
-            if (word !in node.topWords) {
-                if (node.topWords.size < topWordsPerPrefix) {
-                    node.topWords.add(word)
-                } else {
-                    val lowest = node.topWords.lastOrNull()
-                    if (lowest == null || score(word) > score(lowest)) {
-                        node.topWords.removeAt(node.topWords.lastIndex)
-                        node.topWords.add(word)
-                    }
-                }
-
-                node.topWords.sortByDescending { score(it) }
-            }
+            offer(node, word)
         }
 
         node.terminalWord = word
+    }
+
+    /** Root se word tak ke nodes (root shamil), ya null agar word trie mein nahi. */
+    private fun pathNodes(word: String): List<TrieNode>? {
+        val nodes = ArrayList<TrieNode>(word.length + 1)
+        var node = root
+        nodes.add(node)
+        for (char in word) {
+            node = node.children[char] ?: return null
+            nodes.add(node)
+        }
+        return nodes
     }
 
     /**
      * Re-rank this word along its path after personal learning changes its score.
      */
     private fun refreshWordInTrie(word: String) {
-        var node = root
-        val path = ArrayList<TrieNode>()
-
-        for (char in word) {
-            node = node.children[char] ?: return
-            path.add(node)
-        }
-
-        path.forEach { current ->
-            current.topWords.remove(word)
-            if (current.topWords.size < topWordsPerPrefix) {
-                current.topWords.add(word)
-            } else {
-                val lowest = current.topWords.lastOrNull()
-                if (lowest == null || score(word) > score(lowest)) {
-                    current.topWords.removeAt(current.topWords.lastIndex)
-                    current.topWords.add(word)
-                }
-            }
-            current.topWords.sortByDescending { score(it) }
+        pathNodes(word)?.forEach { node ->
+            node.topWords.remove(word)
+            offer(node, word)
         }
     }
 
-    private fun removeFromTrie(word: String) {
-        var node = root
-        for (char in word) {
-            node = node.children[char] ?: return
-            node.topWords.remove(word)
-        }
-        node.terminalWord = null
-        swipeWords.remove(word)
+    /**
+     * Node ki topWords dobara banata hai: apna word + bachon ki topWords mein se best.
+     * Bache pehle theek ho chuke hone chahiye (neeche se upar ka order).
+     */
+    private fun recomputeTop(node: TrieNode) {
+        val pool = LinkedHashSet<String>()
+        node.terminalWord?.let { pool.add(it) }
+        node.children.values.forEach { pool.addAll(it.topWords) }
+        node.topWords.clear()
+        node.topWords.addAll(pool.sortedByDescending { score(it) }.take(topWordsPerPrefix))
     }
 
     private fun prefixCandidates(prefix: String): List<String> {
@@ -255,7 +264,11 @@ class TypingEngine {
         val results = LinkedHashSet<String>()
         results.add(typed)
 
-        correction(typed)?.let(results::add)
+        // Jo typed hai agar kisi word ka prefix hai to abhi typo nahi maante;
+        // baaki case mein sasta (chhote budget wala) search.
+        if (candidates.isEmpty() || lower in fixes) {
+            correction(typed, suggestionNodeBudget)?.let(results::add)
+        }
 
         candidates.forEach { candidate ->
             results.add(matchCase(typed, candidate))
@@ -268,7 +281,7 @@ class TypingEngine {
     // Autocorrect: Trie-pruned Levenshtein search
     // --------------------------------------------------
 
-    fun correction(typed: String): String? {
+    fun correction(typed: String, maxVisitedNodes: Int = 12000): String? {
         val lower = normalized(typed)
 
         fixes[lower]?.let { fixed ->
@@ -284,7 +297,6 @@ class TypingEngine {
         val initialRow = IntArray(lower.length + 1) { it }
         val matches = ArrayList<Pair<String, Int>>(32)
         var visitedNodes = 0
-        val maxVisitedNodes = 12000
 
         fun search(node: TrieNode, previousRow: IntArray) {
             if (visitedNodes >= maxVisitedNodes) return
@@ -327,47 +339,200 @@ class TypingEngine {
     }
 
     // --------------------------------------------------
-    // Basic glide decoder
+    // Glide decoder (geometric)
     // --------------------------------------------------
 
+    /** Ek letter key ka center, screen pixels mein. */
+    class GlideKey(val letter: Char, val x: Float, val y: Float)
+
+    // Tuning. Saari doori "key width" ki ikai mein hai, isliye screen size se bandhi nahi.
+    internal var glideSamples = 32
+    internal var glideLmWeight = 0.05
+    internal var glideContextWeight = 0.25
+    internal var glideCoverWeight = 0.5
+    internal var glideCoverSlack = 0.55
+    internal var glideLengthWeight = 0.3
+
     /**
-     * The UI supplies the keys crossed by the finger, including the keys in
-     * between. A word matches when it starts and ends where the swipe did and
-     * its letters appear in order along the path. Longer and more frequent
-     * words rank higher. This is not a geometric gesture decoder.
+     * Finger ke asli path ko har candidate word ke "ideal path" se match karta hai
+     * (word ke letters ke key centers ko jodne wali line). Dono ko barabar doori ke
+     * points par resample karke average doori nikalti hai, phir:
+     *  - jo letters path ke paas se nahi guzre un par penalty,
+     *  - path aur ideal path ki lambai ka farq,
+     *  - word ki frequency, personal learning aur pichhle words ka context (bonus).
+     *
+     * [points] = x0,y0,x1,y1,... screen pixels. Sabse achha word pehle.
      */
-    fun suggestSwipe(path: String): String? {
-        val keys = collapse(normalized(path).filter { it.isLetter() })
-        if (keys.length < 2) return null
+    fun suggestSwipe(
+        points: FloatArray,
+        keys: List<GlideKey>,
+        keyWidth: Float,
+        previous: String? = null,
+        previousPrevious: String? = null,
+        limit: Int = 3
+    ): List<String> {
+        if (points.size < 4 || keyWidth <= 0f || keys.isEmpty()) return emptyList()
 
-        var best: String? = null
-        var bestScore = 0.0
-
-        for (word in swipeWords) {
-            if (word.length < 2 || word.first() != keys.first()) continue
-
-            val letters = collapse(word.filter { it.isLetter() })
-            if (letters.isEmpty() || letters.last() != keys.last()) continue
-
-            var position = 0
-            for (key in keys) {
-                if (position < letters.length && letters[position] == key) position++
-            }
-            if (position < letters.length) continue
-
-            val rank = score(word) + letters.length * 1500.0
-            if (best == null || rank > bestScore) {
-                best = word
-                bestScore = rank
+        val kw = keyWidth.toDouble()
+        val cx = DoubleArray(26)
+        val cy = DoubleArray(26)
+        val has = BooleanArray(26)
+        for (key in keys) {
+            val i = key.letter - 'a'
+            if (i in 0..25) {
+                cx[i] = key.x / kw
+                cy[i] = key.y / kw
+                has[i] = true
             }
         }
 
-        return best
+        val count = points.size / 2
+        val ux = DoubleArray(count) { points[2 * it] / kw }
+        val uy = DoubleArray(count) { points[2 * it + 1] / kw }
+        val userLen = pathLength(ux, uy, count)
+        if (userLen < 1.0) return emptyList() // tap ya bahut chhoti harkat
+
+        val samples = glideSamples
+        val sx = DoubleArray(samples)
+        val sy = DoubleArray(samples)
+        resample(ux, uy, count, samples, sx, sy)
+
+        val previousWord = previous?.let(::normalized)
+        val previousContext = previousWord?.let { bigrams[it] }
+        val trigramContext = if (previousWord != null && previousPrevious != null) {
+            trigrams["${normalized(previousPrevious)}\u0001$previousWord"]
+        } else {
+            null
+        }
+
+        val maxLetters = 48
+        val tx = DoubleArray(maxLetters)
+        val ty = DoubleArray(maxLetters)
+        val letterIndex = IntArray(maxLetters)
+        val rx = DoubleArray(samples)
+        val ry = DoubleArray(samples)
+
+        val bestWords = ArrayList<String>(limit + 1)
+        val bestCosts = ArrayList<Double>(limit + 1)
+
+        // Pehle tight, phir loose: start/end key ke aas-paas ke candidates.
+        for (radius in doubleArrayOf(1.35, 2.2)) {
+            for (word in swipeWords) {
+                if (word.length < 2 || word.length > maxLetters) continue
+
+                val first = word[0] - 'a'
+                if (first !in 0..25 || !has[first] ||
+                    hypot(cx[first] - ux[0], cy[first] - uy[0]) > radius
+                ) continue
+
+                // Word ke collapsed letters ke key centers.
+                var m = 0
+                var valid = true
+                var previousChar = ' '
+                for (char in word) {
+                    if (char == '\'') continue
+                    if (char !in 'a'..'z') { valid = false; break }
+                    if (char == previousChar) continue
+                    previousChar = char
+                    val index = char - 'a'
+                    if (!has[index] || m >= maxLetters) { valid = false; break }
+                    tx[m] = cx[index]
+                    ty[m] = cy[index]
+                    letterIndex[m] = index
+                    m++
+                }
+                if (!valid || m < 2) continue
+
+                val last = letterIndex[m - 1]
+                if (hypot(cx[last] - ux[count - 1], cy[last] - uy[count - 1]) > radius) continue
+
+                val idealLen = pathLength(tx, ty, m)
+                val ratio = idealLen / userLen
+                if (ratio < 0.3 || ratio > 2.2) continue
+
+                resample(tx, ty, m, samples, rx, ry)
+                var distance = 0.0
+                for (i in 0 until samples) distance += hypot(sx[i] - rx[i], sy[i] - ry[i])
+                distance /= samples
+
+                // Jis letter ke paas se path guzra hi nahi, us par penalty.
+                var missed = 0.0
+                for (j in 0 until m) {
+                    var nearest = Double.MAX_VALUE
+                    for (i in 0 until samples) {
+                        val d = hypot(sx[i] - tx[j], sy[i] - ty[j])
+                        if (d < nearest) nearest = d
+                    }
+                    if (nearest > glideCoverSlack) missed += nearest - glideCoverSlack
+                }
+
+                val frequencyLog = ln((frequency[word] ?: 0).toDouble() + 1.0) +
+                    (learned[word] ?: 0) * 0.12
+                val contextLog =
+                    ln((previousContext?.get(word) ?: 0).toDouble() + 1.0) +
+                        ln((trigramContext?.get(word) ?: 0).toDouble() + 1.0) * 1.5
+
+                val cost = distance +
+                    glideCoverWeight * missed +
+                    glideLengthWeight * abs(ln(ratio)) -
+                    glideLmWeight * frequencyLog -
+                    glideContextWeight * glideLmWeight * contextLog
+
+                // Chhoti sorted list: sabse kam cost pehle.
+                var position = bestCosts.size
+                while (position > 0 && bestCosts[position - 1] > cost) position--
+                if (position < limit) {
+                    bestWords.add(position, word)
+                    bestCosts.add(position, cost)
+                    if (bestWords.size > limit) {
+                        bestWords.removeAt(limit)
+                        bestCosts.removeAt(limit)
+                    }
+                }
+            }
+            if (bestWords.isNotEmpty()) break
+        }
+
+        return bestWords
     }
 
-    /** "hello" -> "helo": swipe mein double letter alag nahi dikhta. */
-    private fun collapse(text: String): String = buildString {
-        for (char in text) if (isEmpty() || last() != char) append(char)
+    private fun pathLength(xs: DoubleArray, ys: DoubleArray, count: Int): Double {
+        var total = 0.0
+        for (i in 1 until count) total += hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1])
+        return total
+    }
+
+    /** Path ko barabar arc-length ke [n] points mein badalta hai. */
+    private fun resample(
+        xs: DoubleArray, ys: DoubleArray, count: Int,
+        n: Int, outX: DoubleArray, outY: DoubleArray
+    ) {
+        val total = pathLength(xs, ys, count)
+        if (count < 2 || total <= 0.0) {
+            for (i in 0 until n) { outX[i] = xs[0]; outY[i] = ys[0] }
+            return
+        }
+        val step = total / (n - 1)
+        outX[0] = xs[0]
+        outY[0] = ys[0]
+        var segment = 1
+        var travelled = 0.0
+        var segmentLength = hypot(xs[1] - xs[0], ys[1] - ys[0])
+        for (k in 1 until n) {
+            val target = step * k
+            while (segment < count - 1 && travelled + segmentLength < target) {
+                travelled += segmentLength
+                segment++
+                segmentLength = hypot(xs[segment] - xs[segment - 1], ys[segment] - ys[segment - 1])
+            }
+            val t = if (segmentLength > 0.0) {
+                ((target - travelled) / segmentLength).coerceIn(0.0, 1.0)
+            } else {
+                0.0
+            }
+            outX[k] = xs[segment - 1] + (xs[segment] - xs[segment - 1]) * t
+            outY[k] = ys[segment - 1] + (ys[segment] - ys[segment - 1]) * t
+        }
     }
 
     // --------------------------------------------------
@@ -395,18 +560,32 @@ class TypingEngine {
         val previousWord = previous?.let(::normalized) ?: return
         if (!validWord(previousWord)) return
 
-        // Memory ki seema: bahut zyada naye context nahi jodte.
-        if (previousWord !in bigrams && bigrams.size >= maxContexts) return
-        val bigram = bigrams.getOrPut(previousWord) { HashMap() }
-        bigram[lower] = ((bigram[lower] ?: 0) + 1).coerceAtMost(100000)
+        bump(bigrams, previousWord, lower)
 
         val previousPreviousWord = previousPrevious?.let(::normalized)
         if (previousPreviousWord != null && validWord(previousPreviousWord)) {
-            val contextKey = "$previousPreviousWord\u0001$previousWord"
-            if (contextKey !in trigrams && trigrams.size >= maxContexts) return
-            val trigram = trigrams.getOrPut(contextKey) { HashMap() }
-            trigram[lower] = ((trigram[lower] ?: 0) + 1).coerceAtMost(100000)
+            bump(trigrams, "$previousPreviousWord\u0001$previousWord", lower)
         }
+    }
+
+    /**
+     * Context ka count badhata hai. Limit poori ho to sabse kam use hua context
+     * (ya context ka sabse kam use hua word) hatata hai, naye ko jagah milti hai.
+     */
+    private fun bump(
+        contexts: HashMap<String, HashMap<String, Int>>, context: String, word: String
+    ) {
+        val next = contexts[context] ?: run {
+            if (contexts.size >= maxContexts) {
+                contexts.minByOrNull { it.value.values.sum() }?.key
+                    ?.let { contexts.remove(it) }
+            }
+            HashMap<String, Int>().also { contexts[context] = it }
+        }
+        if (word !in next && next.size >= maxWordsPerContext) {
+            next.minByOrNull { it.value }?.key?.let { next.remove(it) }
+        }
+        next[word] = ((next[word] ?: 0) + 1).coerceAtMost(100000)
     }
 
     private fun matchCase(typed: String, word: String): String {
@@ -429,30 +608,33 @@ class TypingEngine {
     fun export(): String = buildString {
         learned.entries
             .sortedByDescending { it.value }
-            .take(2000)
+            .take(maxLearnedWords)
             .forEach { (word, count) ->
                 append("w $word $count\n")
             }
 
+        // Sabse zyada use hue contexts, map ke arbitrary order mein se nahi.
         bigrams.entries
-            .take(1000)
+            .sortedByDescending { it.value.values.sum() }
+            .take(maxContexts)
             .forEach { (previous, map) ->
                 map.entries
                     .sortedByDescending { it.value }
-                    .take(5)
+                    .take(maxWordsPerContext)
                     .forEach { (word, count) ->
                         append("b $previous $word $count\n")
                     }
             }
 
         trigrams.entries
-            .take(1000)
+            .sortedByDescending { it.value.values.sum() }
+            .take(maxContexts)
             .forEach { (context, map) ->
                 val words = context.split('\u0001')
                 if (words.size == 2) {
                     map.entries
                         .sortedByDescending { it.value }
-                        .take(5)
+                        .take(maxWordsPerContext)
                         .forEach { (word, count) ->
                             // Exactly five fields: t previousPrevious previous word count
                             append("t ${words[0]} ${words[1]} $word $count\n")
@@ -507,10 +689,25 @@ class TypingEngine {
         learned.clear()
         bigrams.clear()
         trigrams.clear()
+        if (words.isEmpty()) return
 
-        // Poora trie dobara banane se keyboard atak jaata, sirf ye words badlo.
-        words.forEach { word ->
-            if (word in frequency) refreshWordInTrie(word) else removeFromTrie(word)
+        // Poora trie dobara banane se keyboard atak jaata. Sirf in words ke raste ke
+        // nodes dobara banate hain, aur bachon ki topWords se refill karte hain, taaki
+        // pehle bahar hue dusre words wapas aa jaayein.
+        val depth = HashMap<TrieNode, Int>()
+        val dropped = HashSet<String>()
+        for (word in words) {
+            val path = pathNodes(word) ?: continue
+            path.forEachIndexed { index, node -> depth[node] = index }
+            if (word !in frequency) {
+                path.last().terminalWord = null
+                dropped.add(word)
+            }
         }
+        if (dropped.isNotEmpty()) swipeWords.removeAll(dropped)
+
+        depth.entries
+            .sortedByDescending { it.value }
+            .forEach { recomputeTop(it.key) }
     }
 }

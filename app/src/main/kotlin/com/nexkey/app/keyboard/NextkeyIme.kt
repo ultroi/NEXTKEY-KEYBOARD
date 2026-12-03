@@ -1,16 +1,17 @@
 package com.nexkey.app.keyboard
 
-import android.content.ClipDescription
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -22,16 +23,30 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.widget.AbsListView
+import android.widget.BaseAdapter
+import android.widget.FrameLayout
+import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.hypot
+import com.nexkey.app.MainActivity
+
+/** ClipDescription.EXTRA_IS_SENSITIVE ki value; API 33 se pehle bhi kai apps yahi key set karti hain. */
+private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
+/** Ek glide ka max path (x,y ke values), bahut lamba hone par aage record nahi hota. */
+private const val MAX_GLIDE_VALUES = 4000
+private const val CLIPBOARD_PREVIEW_DURATION_MS = 4_500L
 
 class NexkeyIme : InputMethodService() {
 
-    private enum class Layout { LETTERS, SYMBOLS, SYMBOLS_ALT, EMOJI, SETTINGS, CLIPBOARD }
+    private enum class Layout { LETTERS, SYMBOLS, SYMBOLS_ALT, NUMERIC, EMOJI, SETTINGS, THEME_EDITOR, CLIPBOARD }
 
     private enum class KeyType {
         CHARACTER, SHIFT, DELETE, MODE, SYMBOL_PAGE, EMOJI, SPACE, ENTER
@@ -44,7 +59,9 @@ class NexkeyIme : InputMethodService() {
         val alternate: String? = null
     )
 
-    private data class Correction(val original: String, val replaced: String)
+    /** [suffix] = correction ke baad jo character gaya (space, punctuation ya newline). */
+    private data class Correction(
+        val original: String, val replaced: String, val suffix: String = " ")
 
     private data class HitBox(
         val value: String, val x: Float, val y: Float,
@@ -63,16 +80,7 @@ class NexkeyIme : InputMethodService() {
         "b" to ";", "n" to "!", "m" to "?"
     )
 
-    private val emojiCategories = listOf(
-        "🔥" to ("😭 😂 🤣 ❤️ 🥹 😍 🥰 😊 🙏 ✨ 🔥 💀 🥺 😅 👍 🫶 💔 😘 🤔 🙄 😎 🤡 👀 💯 🎉 " +
-            "🥲 😩 😤 😡 🤯 🫡 🤝 👏 💪 ✅ 🤍 🩷 💕 😁 😉 🙂 🙃 😴 🤗 🤭 😳 🥳 😏 👌 🌹"),
-        "😀" to ("😀 😃 😄 😆 😇 😋 😛 😜 🤪 🤨 🧐 🤓 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😢 😠 🤬 " +
-            "😱 😨 😰 😥 😓 🤥 😶 😐 😑 😬 🤐 🤢 🤮 🤧 😷 🤒"),
-        "👋" to ("👋 🤚 ✋ 🖖 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 👎 ✊ 👊 🤛 🤜 🙌 👐 🤲 ✍️ 🧠 👑"),
-        "🐶" to ("🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🦋 🐝 🌸 🌻 🌳 🌙 ⭐ 🌈"),
-        "🍕" to ("🍎 🍌 🍇 🍉 🥭 🍓 🍕 🍔 🍟 🌭 🍿 🍩 🍪 🎂 🍫 🍦 ☕ 🍵 🥤 🍛 🍚 🥗 🌶️ 🧀"),
-        "⚽" to ("⚽ 🏏 🏀 🎾 🏆 🎮 🎧 🎵 📱 💻 📷 💡 📚 ✏️ 📌 💰 🚗 🚲 ✈️ 🚀 🏠 ⏰ 🎁 🔒")
-    )
+    private var emojiCategories: List<Pair<String, List<String>>> = fallbackEmojiCategories()
 
     private lateinit var prefs: KeyboardPrefs
     private lateinit var clips: ClipboardStore
@@ -91,8 +99,11 @@ class NexkeyIme : InputMethodService() {
     private var lastShiftTap = 0L
     private var lastSpaceTap = 0L
     private var lastCorrection: Correction? = null
+    /** User ne correction undo ki: same spelling ko agle space par dobara force-correct na karo. */
+    private var autocorrectOptOutWord: String? = null
     private var pending: Press? = null
     private var emojiCategory = 0
+    private var themeEditorScrollY = 0
     private var resizing = false
 
     private var root: LinearLayout? = null
@@ -101,8 +112,18 @@ class NexkeyIme : InputMethodService() {
     private val letterKeys = mutableListOf<Pair<KeyView, String>>()
     private var shiftKey: KeyView? = null
     private val hitBoxes = mutableListOf<HitBox>()
-    private val glidePath = mutableListOf<String>()
+    /** Glide ka asli path: x0,y0,x1,y1,... (screen pixels), key dabte hi se. */
+    private val glidePoints = mutableListOf<Float>()
+    private var trailView: GlideTrailView? = null
     private var clipListening = false
+
+    // A copied clip briefly replaces the NEXKEY title in the centre toolbar slot.
+    // The clip itself is still persisted by ClipboardStore when history is enabled.
+    private var clipboardPreviewText: String? = null
+    private val clearClipboardPreview = Runnable {
+        clipboardPreviewText = null
+        updateSuggestions()
+    }
 
     private val theme get() = prefs.theme
 
@@ -118,8 +139,32 @@ class NexkeyIme : InputMethodService() {
     // App mein theme ya size badle to keyboard turant update ho.
     private val prefListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == "theme" || key == "keySize" || key == "numberRow") {
-                handler.post { render() }
+            when {
+                key == "theme" || key == "keySize" || key == "numberRow" ||
+                    key?.startsWith("customTheme_") == true ||
+                    key?.startsWith("importedTheme_") == true ||
+                    key == "imported_theme_packs" -> {
+                    handler.post { render() }
+                }
+                key == "clipboardHistoryEnabled" -> {
+                    handler.post {
+                        if (prefs.clipboardHistory && !isPrivate()) {
+                            clips.load()
+                            updateClipListener()
+                        } else {
+                            clips.forget()
+                            stopClipListener()
+                            clearClipboardPreviewNow()
+                        }
+                        if (currentLayout == Layout.CLIPBOARD) render()
+                    }
+                }
+                key == "clipExpiryHours" || key == "clipLimit" -> {
+                    handler.post {
+                        clips.prune()
+                        if (currentLayout == Layout.CLIPBOARD) render()
+                    }
+                }
             }
         }
 
@@ -146,6 +191,7 @@ class NexkeyIme : InputMethodService() {
 
         prefs.raw.registerOnSharedPreferenceChangeListener(prefListener)
         loadDictionary()
+        loadEmojis()
     }
 
     private fun loadDictionary() {
@@ -183,39 +229,86 @@ class NexkeyIme : InputMethodService() {
         }
         root = view
         render()
-        return view
+
+        // Keyboard ke upar glide trail ka overlay.
+        val trail = GlideTrailView(this)
+        trail.color = theme.accent
+        trailView = trail
+
+        return object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                measureChildWithMargins(view, widthMeasureSpec, 0, heightMeasureSpec, 0)
+                val width = MeasureSpec.getSize(widthMeasureSpec)
+                val height = view.measuredHeight
+                setMeasuredDimension(width, height)
+                trail.measure(
+                    MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+                )
+            }
+        }.apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(view, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ))
+            addView(trail, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ))
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         syncLearningSettings()
 
+        if (privacy.isPrivate(info)) clearClipboardPreviewNow()
+
         if (prefs.clipboardHistory && !privacy.isPrivate(info)) {
+            // Pehle se clipboard mein pada clip yahan capture nahi hota: wo kisi
+            // password manager se aaya ho sakta hai. Sirf keyboard khula ho tab
+            // hone wali copy listener se pakadi jaati hai.
             clips.load()
-            captureClip()
         } else {
             clips.forget()
         }
         updateClipListener()
 
-        val inputClass = (info?.inputType ?: 0) and InputType.TYPE_MASK_CLASS
-        currentLayout = if (
+        val inputType = info?.inputType ?: 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val isNumericPassword =
+            inputClass == InputType.TYPE_CLASS_NUMBER &&
+                (inputType and InputType.TYPE_MASK_VARIATION) ==
+                    InputType.TYPE_NUMBER_VARIATION_PASSWORD
+
+        currentLayout = when {
+            isNumericPassword -> Layout.NUMERIC
             inputClass == InputType.TYPE_CLASS_NUMBER ||
-            inputClass == InputType.TYPE_CLASS_PHONE ||
-            inputClass == InputType.TYPE_CLASS_DATETIME
-        ) Layout.SYMBOLS else Layout.LETTERS
+                inputClass == InputType.TYPE_CLASS_PHONE ||
+                inputClass == InputType.TYPE_CLASS_DATETIME -> Layout.SYMBOLS
+            else -> Layout.LETTERS
+        }
 
         resizing = false
+        themeEditorScrollY = 0
         shiftMode = 0
         lastShiftTap = 0L
         lastSpaceTap = 0L
         lastCorrection = null
+        autocorrectOptOutWord = null
         updateAutoCap()
         render()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         handler.removeCallbacksAndMessages(null)
+        clipboardPreviewText = null
         pending = null
         stopClipListener()
         saveLearning()
@@ -279,15 +372,24 @@ class NexkeyIme : InputMethodService() {
         letterKeys.clear()
         shiftKey = null
         shownShift = -1
+        statusView = null
+        suggestionViews.clear()
         view.setBackgroundColor(theme.background)
+        trailView?.color = theme.accent
+        trailView?.clear()
 
-        if (resizing) addResizeBar(view) else addToolbar(view)
+        when {
+            resizing -> addResizeBar(view)
+            currentLayout != Layout.NUMERIC -> addToolbar(view)
+        }
         when (currentLayout) {
             Layout.LETTERS -> renderLetters(view)
             Layout.SYMBOLS -> renderSymbols(view, false)
             Layout.SYMBOLS_ALT -> renderSymbols(view, true)
+            Layout.NUMERIC -> renderNumeric(view)
             Layout.EMOJI -> renderEmoji(view)
             Layout.SETTINGS -> renderSettings(view)
+            Layout.THEME_EDITOR -> renderThemeEditor(view)
             Layout.CLIPBOARD -> renderClipboard(view)
         }
     }
@@ -329,6 +431,7 @@ class NexkeyIme : InputMethodService() {
             privacy.incognito = !privacy.incognito
             if (privacy.incognito) {
                 clips.forget()
+                clearClipboardPreviewNow()
                 stopClipListener()
             } else if (prefs.clipboardHistory && !isPrivate()) {
                 clips.load()
@@ -468,6 +571,33 @@ class NexkeyIme : InputMethodService() {
         addBottomRow(parent, KeySpec("ABC", 1.5f, KeyType.MODE))
     }
 
+    /**
+     * Numeric password fields get an isolated PIN pad:
+     * no suggestions, clipboard, emoji, symbols, or letter-layout switch.
+     */
+    private fun renderNumeric(parent: LinearLayout) {
+        addKeyRow(parent, keys("1 2 3"))
+        addKeyRow(parent, keys("4 5 6"))
+        addKeyRow(parent, keys("7 8 9"))
+        addNumericBottomRow(parent)
+    }
+
+    private fun addNumericBottomRow(parent: LinearLayout) {
+        addKeyRow(parent, listOf(
+            KeySpec("⌫", type = KeyType.DELETE),
+            KeySpec("0"),
+            KeySpec(numericActionLabel(), 1.2f, KeyType.ENTER)
+        ))
+    }
+
+    private fun numericActionLabel(): String = when (enterAction()) {
+        EditorInfo.IME_ACTION_NEXT -> "Next"
+        EditorInfo.IME_ACTION_GO -> "Go"
+        EditorInfo.IME_ACTION_SEARCH -> "Search"
+        EditorInfo.IME_ACTION_SEND -> "Send"
+        else -> "OK"
+    }
+
     private fun addBottomRow(parent: LinearLayout, mode: KeySpec) {
         val type = currentInputEditorInfo?.inputType ?: 0
         val isText = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT
@@ -571,7 +701,12 @@ class NexkeyIme : InputMethodService() {
                     gliding = false
                     downX = event.rawX
                     downY = event.rawY
-                    if (isLetter) measureLetters()
+                    if (isLetter) {
+                        measureLetters()
+                        glidePoints.clear()
+                        glidePoints.add(event.rawX)
+                        glidePoints.add(event.rawY)
+                    }
 
                     if (spec.type == KeyType.CHARACTER) {
                         press = Press { handleKey(spec) }
@@ -583,27 +718,40 @@ class NexkeyIme : InputMethodService() {
                 }
 
                 MotionEvent.ACTION_MOVE -> if (isLetter) {
+                    // Path shuru se record hota hai (glide shuru hone se pehle ka hissa bhi).
+                    val dx = event.rawX - event.x
+                    val dy = event.rawY - event.y
+                    val before = glidePoints.size
+                    if (glidePoints.size < MAX_GLIDE_VALUES) {
+                        for (i in 0 until event.historySize) {
+                            glidePoints.add(event.getHistoricalX(0, i) + dx)
+                            glidePoints.add(event.getHistoricalY(0, i) + dy)
+                        }
+                        glidePoints.add(event.rawX)
+                        glidePoints.add(event.rawY)
+                    }
+
                     val farEnough = hypot(
                         (event.rawX - downX).toDouble(),
                         (event.rawY - downY).toDouble()) > dp(24)
-                    if (!gliding && farEnough && prefs.glideTyping && canAssist() &&
+                    if (!gliding && farEnough && prefs.glideTyping && canGlide() &&
                         pending === press && nearestLetter(event.rawX, event.rawY) != spec.label
                     ) {
                         gliding = true
                         pending = null
                         handler.removeCallbacks(longPress)
-                        glidePath.clear()
-                        glidePath.add(spec.label)
-                    }
-                    if (gliding) {
-                        val dx = event.rawX - event.x
-                        val dy = event.rawY - event.y
-                        for (i in 0 until event.historySize) {
-                            recordGlide(
-                                event.getHistoricalX(0, i) + dx,
-                                event.getHistoricalY(0, i) + dy)
+                        // Ab tak ka poora path trail mein.
+                        var i = 0
+                        while (i + 1 < glidePoints.size) {
+                            trailView?.add(glidePoints[i], glidePoints[i + 1])
+                            i += 2
                         }
-                        recordGlide(event.rawX, event.rawY)
+                    } else if (gliding) {
+                        var i = before
+                        while (i + 1 < glidePoints.size) {
+                            trailView?.add(glidePoints[i], glidePoints[i + 1])
+                            i += 2
+                        }
                     }
                 }
 
@@ -611,7 +759,10 @@ class NexkeyIme : InputMethodService() {
                     key.isPressed = false
                     handler.removeCallbacks(longPress)
                     when {
-                        gliding -> commitGlide(glidePath.joinToString(""))
+                        gliding -> {
+                            trailView?.clear()
+                            commitGlide()
+                        }
                         spec.type == KeyType.CHARACTER ->
                             if (pending === press) flushPending()
                         spec.type != KeyType.SHIFT -> {
@@ -625,6 +776,8 @@ class NexkeyIme : InputMethodService() {
                     key.isPressed = false
                     handler.removeCallbacks(longPress)
                     if (pending === press) pending = null
+                    glidePoints.clear()
+                    trailView?.clear()
                 }
             }
             true
@@ -660,16 +813,32 @@ class NexkeyIme : InputMethodService() {
             dx * dx + dy * dy
         }?.value
 
-    private fun recordGlide(x: Float, y: Float) {
-        val letter = nearestLetter(x, y) ?: return
-        if (glidePath.lastOrNull() != letter) glidePath.add(letter)
-    }
-
-    private fun commitGlide(path: String) {
-        glidePath.clear()
-        if (!canAssist()) return
+    /** Finger ke asli path se word decode karke likhta hai. */
+    private fun commitGlide() {
+        val points = glidePoints.toFloatArray()
+        glidePoints.clear()
+        if (!canGlide()) return
         val connection = currentInputConnection ?: return
-        val word = engine.suggestSwipe(path) ?: return
+
+        // Abhi kuch likha hua word ho to uske baad space aayega; context usi hisaab se.
+        val text = textBefore()
+        val needsSpace = currentWord(text).isNotEmpty()
+        val (previous, older) = if (canAssist()) {
+            context(if (needsSpace) "$text " else text)
+        } else {
+            null to null
+        }
+
+        val keys = hitBoxes.map {
+            TypingEngine.GlideKey(it.value[0], it.x, it.y)
+        }
+        val keyWidth = if (hitBoxes.isEmpty()) {
+            0f
+        } else {
+            hitBoxes.map { it.halfWidth * 2f }.average().toFloat()
+        }
+        val word = engine.suggestSwipe(points, keys, keyWidth, previous, older)
+            .firstOrNull() ?: return
         val output = when (shiftMode) {
             2 -> word.uppercase()
             1 -> word.replaceFirstChar { it.uppercase() }
@@ -677,7 +846,7 @@ class NexkeyIme : InputMethodService() {
         }
         connection.beginBatchEdit()
         // Pehle se likha word delete nahi hota, bas space lagta hai.
-        if (currentWord(textBefore()).isNotEmpty()) connection.commitText(" ", 1)
+        if (needsSpace) connection.commitText(" ", 1)
         val before = textBefore()
         connection.commitText("$output ", 1)
         connection.endBatchEdit()
@@ -740,6 +909,7 @@ class NexkeyIme : InputMethodService() {
                         moved = true
                         if (pending === press) pending = null
                         lastCorrection = null
+                        autocorrectOptOutWord = null
                         val code = if (steps < 0) {
                             KeyEvent.KEYCODE_DPAD_LEFT
                         } else {
@@ -788,6 +958,7 @@ class NexkeyIme : InputMethodService() {
 
     private fun switchTo(layout: Layout) {
         resizing = false
+        if (layout != Layout.THEME_EDITOR) themeEditorScrollY = 0
         currentLayout = layout
         render()
     }
@@ -822,12 +993,14 @@ class NexkeyIme : InputMethodService() {
 
     private fun commitText(value: String) {
         val connection = currentInputConnection ?: return
-        lastCorrection = null
         lastSpaceTap = 0L
         connection.beginBatchEdit()
-        if (value in listOf(".", ",", "!", "?", ";", ":")) finishWord()
+        val correction =
+            if (value in listOf(".", ",", "!", "?", ";", ":")) finishWord() else null
         connection.commitText(value, 1)
         connection.endBatchEdit()
+        // Punctuation se hui correction par bhi backspace original word wapas laye.
+        lastCorrection = correction?.copy(suffix = value)
         if (shiftMode == 1) shiftMode = 0
         afterTyping()
     }
@@ -839,8 +1012,20 @@ class NexkeyIme : InputMethodService() {
         val before = textBefore()
         val word = currentWord(before)
         if (word.isEmpty()) return null
+        // Cursor word ke beech mein hai ("he|llo"): aadha word correct/learn nahi karte.
+        if (wordAfterCursor().isNotEmpty()) return null
 
-        val fixed = if (prefs.autocorrect) engine.correction(word) else null
+        // If the user undid the previous correction, preserve this exact spelling once.
+        val keepOriginal = autocorrectOptOutWord?.equals(word, ignoreCase = true) == true
+        if (autocorrectOptOutWord != null) {
+            autocorrectOptOutWord = null
+        }
+
+        val fixed = if (prefs.autocorrect && !keepOriginal) {
+            engine.correction(word)
+        } else {
+            null
+        }
         if (fixed != null) {
             connection.deleteSurroundingText(word.length, 0)
             connection.commitText(fixed, 1)
@@ -883,7 +1068,7 @@ class NexkeyIme : InputMethodService() {
 
         // Autocorrect ke turant baad backspace = original word wapas
         if (correction != null && !isPrivate()) {
-            val expected = correction.replaced + " "
+            val expected = correction.replaced + correction.suffix
             if (connection.getTextBeforeCursor(expected.length, 0)?.toString() == expected &&
                 connection.getSelectedText(0).isNullOrEmpty()
             ) {
@@ -891,8 +1076,16 @@ class NexkeyIme : InputMethodService() {
                 connection.deleteSurroundingText(expected.length, 0)
                 connection.commitText(correction.original, 1)
                 connection.endBatchEdit()
+                autocorrectOptOutWord = correction.original
                 afterTyping()
                 return
+            }
+        }
+
+        if (autocorrectOptOutWord != null) {
+            val beforeDelete = textBefore()
+            if (beforeDelete.lastOrNull()?.let(::isWordChar) == true) {
+                autocorrectOptOutWord = null
             }
         }
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
@@ -906,6 +1099,7 @@ class NexkeyIme : InputMethodService() {
         }
         val connection = currentInputConnection ?: return
         lastCorrection = null
+        autocorrectOptOutWord = null
         if (!connection.getSelectedText(0).isNullOrEmpty()) {
             connection.commitText("", 1)
             return
@@ -920,26 +1114,34 @@ class NexkeyIme : InputMethodService() {
     private fun handleEnter() {
         val connection = currentInputConnection ?: return
         lastCorrection = null
-        finishWord()
+        val correction = finishWord()
         val action = enterAction()
         if (action != EditorInfo.IME_ACTION_NONE) {
             connection.performEditorAction(action)
         } else {
             sendKeyChar('\n')
+            lastCorrection = correction?.copy(suffix = "\n")
         }
         afterTyping()
     }
 
     private fun enterAction(): Int {
-        val options = currentInputEditorInfo?.imeOptions ?: return EditorInfo.IME_ACTION_NONE
+        val numericFallback = currentLayout == Layout.NUMERIC
+        val options = currentInputEditorInfo?.imeOptions
+            ?: return if (numericFallback) EditorInfo.IME_ACTION_DONE
+                else EditorInfo.IME_ACTION_NONE
+
         if (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) {
-            return EditorInfo.IME_ACTION_NONE
+            return if (numericFallback) EditorInfo.IME_ACTION_DONE
+                else EditorInfo.IME_ACTION_NONE
         }
+
         val action = options and EditorInfo.IME_MASK_ACTION
-        return if (action == EditorInfo.IME_ACTION_UNSPECIFIED) {
-            EditorInfo.IME_ACTION_NONE
-        } else {
-            action
+        return when (action) {
+            EditorInfo.IME_ACTION_UNSPECIFIED, EditorInfo.IME_ACTION_NONE ->
+                if (numericFallback) EditorInfo.IME_ACTION_DONE
+                else EditorInfo.IME_ACTION_NONE
+            else -> action
         }
     }
 
@@ -959,10 +1161,18 @@ class NexkeyIme : InputMethodService() {
 
     private fun canAssist() = privacy.allowsAssistance(currentInputEditorInfo)
 
+    private fun canGlide() = privacy.allowsGlide(currentInputEditorInfo)
+
     private fun textBefore(): String =
         currentInputConnection?.getTextBeforeCursor(100, 0)?.toString().orEmpty()
 
+    private fun textAfter(): String =
+        currentInputConnection?.getTextAfterCursor(40, 0)?.toString().orEmpty()
+
     private fun isWordChar(c: Char) = c.isLetter() || c == '\''
+
+    /** Cursor ke baad usi word ka bacha hissa ("he|llo" mein "llo"). */
+    private fun wordAfterCursor() = textAfter().takeWhile { isWordChar(it) }
 
     private fun currentWord(text: String) = text.takeLastWhile { isWordChar(it) }
 
@@ -985,6 +1195,23 @@ class NexkeyIme : InputMethodService() {
     private fun updateSuggestions() {
         val status = statusView ?: return
         val private = isPrivate()
+
+        // Privacy takes precedence over a previously copied preview.
+        if (private) {
+            clipboardPreviewText = null
+            handler.removeCallbacks(clearClipboardPreview)
+        } else {
+            val preview = clipboardPreviewText
+            if (!preview.isNullOrBlank()) {
+                val oneLine = preview.replace(Regex("\\s+"), " ").trim()
+                status.text = "📋 $oneLine"
+                status.contentDescription = "Copied to clipboard: $preview"
+                status.visibility = View.VISIBLE
+                suggestionViews.forEach { it.visibility = View.GONE }
+                return
+            }
+        }
+
         val words = if (private || !prefs.suggestions || !canAssist()) {
             emptyList()
         } else {
@@ -998,11 +1225,26 @@ class NexkeyIme : InputMethodService() {
             private -> "🔒 PRIVATE"
             else -> "NEXKEY"
         }
+        status.contentDescription = status.text
         status.visibility = if (words.isEmpty()) View.VISIBLE else View.GONE
         suggestionViews.forEachIndexed { index, view ->
             view.text = words.getOrNull(index).orEmpty()
             view.visibility = if (words.isEmpty()) View.GONE else View.VISIBLE
         }
+    }
+
+    private fun showClipboardPreview(value: String) {
+        if (value.isBlank() || isPrivate() || privacy.incognito) return
+        clipboardPreviewText = value.take(400)
+        handler.removeCallbacks(clearClipboardPreview)
+        updateSuggestions()
+        handler.postDelayed(clearClipboardPreview, CLIPBOARD_PREVIEW_DURATION_MS)
+    }
+
+    private fun clearClipboardPreviewNow() {
+        handler.removeCallbacks(clearClipboardPreview)
+        clipboardPreviewText = null
+        updateSuggestions()
     }
 
     private fun scheduleSuggestions() {
@@ -1015,12 +1257,20 @@ class NexkeyIme : InputMethodService() {
         val connection = currentInputConnection ?: return
         val before = textBefore()
         val word = currentWord(before)
+        // Cursor word ke beech mein ho to poora word badalna hai, sirf aadha nahi.
+        val after = textAfter()
+        val tail = after.takeWhile { isWordChar(it) }
+        val next = after.getOrNull(tail.length)
+        val needsSpace = next == null || next.isLetterOrDigit()
         connection.beginBatchEdit()
-        if (word.isNotEmpty()) connection.deleteSurroundingText(word.length, 0)
-        connection.commitText("$candidate ", 1)
+        if (word.isNotEmpty() || tail.isNotEmpty()) {
+            connection.deleteSurroundingText(word.length, tail.length)
+        }
+        connection.commitText(if (needsSpace) "$candidate " else candidate, 1)
         connection.endBatchEdit()
         learn(candidate, before.dropLast(word.length))
         lastCorrection = null
+        autocorrectOptOutWord = null
         afterTyping()
     }
 
@@ -1043,6 +1293,82 @@ class NexkeyIme : InputMethodService() {
     // Emoji
     // --------------------------------------------------
 
+    private fun fallbackEmojiCategories(): List<Pair<String, List<String>>> = listOf(
+        "😀" to "😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 🥲 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😮‍💨 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 💀 💩 🤡 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❤️‍🔥 💕 💞 💓 💗 💖 💘 💝".split(" "),
+        "👋" to "👋 🤚 🖐️ ✋ 🖖 👌 🤌 🤏 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 🖕 👇 ☝️ 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🧠 👀 👁️ 👅 👄 👑".split(" "),
+        "🐻" to "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐻‍❄️ 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐒 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🐢 🐍 🦎 🐙 🦑 🦐 🦀 🐡 🐠 🐟 🐬 🐳 🦈 🌸 🌹 🌺 🌻 🌼 🌷 🌱 🌲 🌳 🌴 🌵 🍀 🍁 🍂 🍃".split(" "),
+        "🍔" to "🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍈 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🥦 🥬 🥒 🌶️ 🌽 🥕 🧄 🧅 🥔 🍞 🥐 🥖 🧀 🥚 🍳 🥞 🧇 🥓 🥩 🍗 🍖 🌭 🍔 🍟 🍕 🥪 🌮 🌯 🥗 🍿 🧂 🥫 🍱 🍘 🍙 🍚 🍛 🍜 🍝 🍠 🍢 🍣 🍤 🍡 🥟 🍦 🍧 🍨 🍩 🍪 🎂 🍰 🧁 🥧 🍫 🍬 🍭 ☕ 🍵 🧃 🥤 🧋".split(" "),
+        "⚽" to "⚽ 🏀 🏈 ⚾ 🥎 🎾 🏐 🏉 🥏 🎱 🪀 🏓 🏸 🏒 🏏 ⛳ 🏹 🎣 🤿 🥊 🥋 🎽 🛹 🛼 🛷 ⛸️ 🎯 🎮 🕹️ 🎲 🧩 ♟️ 🎭 🎨 🎬 🎤 🎧 🎼 🎹 🥁 🎷 🎺 🎸 🎻 🏆 🥇 🥈 🥉 🏅 🎖️".split(" "),
+        "💡" to "⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 🖱️ 💾 💿 📀 📷 📸 📹 🎥 📞 ☎️ 📟 📠 📺 📻 🧭 ⏰ ⏱️ ⏲️ ⏳ 🔋 🔌 💡 🔦 🕯️ 💸 💵 💴 💶 💷 💰 💳 💎 ⚖️ 🔧 🔨 ⚒️ 🛠️ ⛏️ ⚙️ 🔗 ⛓️ 🧲 🔫 💣 🔪 🛡️ 🚬 ⚰️ 🔮 🧿 💈 ⚗️ 🔭 🔬 🕳️ 🩹 🩺 💊 💉 🧬 🦠 🧫 🧪 🌡️ 🧹 🧺 🧻 🚽 🚿 🛁 🧼 🧽 🧴 🛎️ 🔑 🗝️ 🚪 🪑 🛋️ 🛏️ 🖼️ 🛍️ 🎁 🎈 🎏 🎀 🎊 🎉 ✉️ 📩 📨 📧 💌 📥 📤 📦 🏷️ 📪 📫 📬 📭 📮 📜 📄 📃 📑 📊 📈 📉 🗒️ 🗓️ 📆 📅 📇 🗃️ 🗳️ 🗄️ 📋 📁 📂 🗂️ 🗞️ 📰 📓 📔 📒 📕 📗 📘 📙 📚 📖 🔖 🧷 📎 🖇️ 📐 📏 📌 📍 ✂️ 🖊️ 🖋️ ✒️ 🖌️ 🖍️ 📝 ✏️ 🔍 🔎 🔏 🔐 🔒 🔓".split(" ")
+    )
+
+    private fun loadEmojis() {
+        Thread({
+            val groups = linkedMapOf<String, LinkedHashSet<String>>()
+            var currentGroup: String? = null
+            val glyphPaint = Paint()
+
+            try {
+                assets.open("emoji-test.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        when {
+                            line.startsWith("# group: ") -> {
+                                val groupName = line.substringAfter("# group: ").trim()
+                                currentGroup = if (groupName == "Component") null else groupName
+                                if (currentGroup != null) {
+                                    groups.getOrPut(groupName) { linkedSetOf() }
+                                }
+                            }
+                            line.isBlank() || line.startsWith("#") -> Unit
+                            else -> {
+                                val group = currentGroup ?: return@forEach
+                                val parts = line.split("#", limit = 2)
+                                if (parts.size != 2) return@forEach
+
+                                val status = parts[0].substringAfter(";", "")
+                                    .trim()
+                                    .substringBefore(' ')
+                                if (status == "fully-qualified") {
+                                    val emoji = parts[1].trim().substringBefore(' ')
+                                    if (emoji.isNotEmpty() && glyphPaint.hasGlyph(emoji)) {
+                                        groups.getOrPut(group) { linkedSetOf() }.add(emoji)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val icons = mapOf(
+                    "Smileys & Emotion" to "😀",
+                    "People & Body" to "👋",
+                    "Animals & Nature" to "🐻",
+                    "Food & Drink" to "🍔",
+                    "Travel & Places" to "🚗",
+                    "Activities" to "⚽",
+                    "Objects" to "💡",
+                    "Symbols" to "🔣",
+                    "Flags" to "🎌"
+                )
+
+                val parsed = groups.mapNotNull { (group, values) ->
+                    if (values.isEmpty()) null else (icons[group] ?: "😀") to values.toList()
+                }
+                if (parsed.isNotEmpty()) {
+                    dictionaryHandler.post {
+                        emojiCategories = parsed
+                        if (currentLayout == Layout.EMOJI) render()
+                    }
+                }
+            } catch (error: Exception) {
+                Log.w("NEXKEY", "Using built-in emoji fallback (emoji-test.txt unavailable)", error)
+            }
+        }, "NEXKEY-Emojis").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun recentEmojis(): List<String> =
         prefs.raw.getString("recent_emojis", "").orEmpty()
             .split(" ").filter { it.isNotEmpty() }
@@ -1059,47 +1385,89 @@ class NexkeyIme : InputMethodService() {
 
     private fun renderEmoji(parent: LinearLayout) {
         val recent = if (isPrivate()) emptyList() else recentEmojis()
-        val pages = listOf("🕘" to recent) +
-            emojiCategories.map { it.first to it.second.split(" ") }
-        if (emojiCategory == 0 && recent.isEmpty()) emojiCategory = 1
+        val pages = listOf("🕘" to recent) + emojiCategories
+        if (emojiCategory >= pages.size) emojiCategory = 0
+        if (emojiCategory == 0 && recent.isEmpty() && pages.size > 1) emojiCategory = 1
 
-        val tabs = LinearLayout(this)
+        val tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         pages.forEachIndexed { index, page ->
-            val tab = text(page.first, 18f, theme.text)
-            if (index == emojiCategory) tab.background = rounded(theme.key)
-            tab.setOnClickListener {
-                feedback(it)
-                emojiCategory = index
-                render()
-            }
-            tabs.addView(tab, LinearLayout.LayoutParams(0, dp(38), 1f))
-        }
-        parent.addView(tabs)
-
-        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        pages[emojiCategory].second.chunked(8).forEach { chunk ->
-            val row = LinearLayout(this)
-            repeat(8) { column ->
-                val emoji = chunk.getOrNull(column).orEmpty()
-                val cell = text(emoji, 24f, theme.text)
-                if (emoji.isNotEmpty()) cell.setOnClickListener {
+            val tab = text(page.first, 18f, theme.text).apply {
+                if (index == emojiCategory) background = rounded(theme.key)
+                setOnClickListener {
                     feedback(it)
-                    commitEmoji(emoji)
+                    emojiCategory = index
+                    render()
                 }
-                row.addView(cell, LinearLayout.LayoutParams(0, dp(46), 1f))
             }
-            grid.addView(row)
+            tabsRow.addView(tab, LinearLayout.LayoutParams(dp(42), dp(38)).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            })
         }
-        val scroll = ScrollView(this)
-        scroll.addView(grid)
-        parent.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            keysHeight() - rowHeight() - dp(38)))
+        val tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(tabsRow, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        parent.addView(tabScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(38)
+        ))
+
+        val emojis = pages[emojiCategory].second
+        if (emojis.isEmpty()) {
+            val emptyBox = panel(parent, keysHeight() - rowHeight() - dp(38))
+            note(emptyBox, "No recent emojis yet. Pick a category tab above.")
+        } else {
+            val grid = GridView(this).apply {
+                numColumns = 8
+                horizontalSpacing = 0
+                verticalSpacing = 0
+                stretchMode = GridView.STRETCH_COLUMN_WIDTH
+                isVerticalScrollBarEnabled = true
+                isHorizontalScrollBarEnabled = false
+                adapter = object : BaseAdapter() {
+                    override fun getCount(): Int = emojis.size
+                    override fun getItem(position: Int): String = emojis[position]
+                    override fun getItemId(position: Int): Long = position.toLong()
+
+                    override fun getView(
+                        position: Int,
+                        convertView: View?,
+                        parentView: ViewGroup
+                    ): View {
+                        val cell = (convertView as? TextView) ?: text("", 24f, theme.text).apply {
+                            minHeight = dp(46)
+                            layoutParams = AbsListView.LayoutParams(
+                                AbsListView.LayoutParams.MATCH_PARENT,
+                                dp(46)
+                            )
+                        }
+                        val emoji = getItem(position)
+                        cell.text = emoji
+                        cell.contentDescription = emoji
+                        cell.setOnClickListener {
+                            feedback(it)
+                            commitEmoji(emoji)
+                        }
+                        return cell
+                    }
+                }
+            }
+            parent.addView(grid, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                keysHeight() - rowHeight() - dp(38)
+            ))
+        }
 
         addKeyRow(parent, listOf(
             KeySpec("ABC", 2f, KeyType.MODE),
             KeySpec("space", 4f, KeyType.SPACE),
-            KeySpec("⌫", 2f, KeyType.DELETE)))
+            KeySpec("⌫", 2f, KeyType.DELETE)
+        ))
     }
 
     // --------------------------------------------------
@@ -1129,16 +1497,23 @@ class NexkeyIme : InputMethodService() {
             val clip = clipboard.primaryClip ?: return
             if (clip.itemCount <= 0) return
             // Password ya OTP jaisi sensitive marked clip save nahi hoti.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                clip.description.extras
-                    ?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
-            ) return
-            val value = clip.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: return
-            clips.add(value)
+            if (isMarkedSensitive(clip)) return
+            // Poora text jaisa hai waisa (trim nahi), saare items ke saath.
+            val value = (0 until clip.itemCount)
+                .mapNotNull { clip.getItemAt(it).coerceToText(this)?.toString() }
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+            if (value.isNotBlank()) {
+                clips.add(value)
+                showClipboardPreview(value)
+            }
         } catch (error: Exception) {
             Log.e("NEXKEY", "Clipboard read failed", error)
         }
     }
+
+    private fun isMarkedSensitive(clip: ClipData): Boolean =
+        clip.description.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true
 
     private fun renderClipboard(parent: LinearLayout) {
         val list = panel(parent, keysHeight() - rowHeight())
@@ -1149,7 +1524,6 @@ class NexkeyIme : InputMethodService() {
                     "encrypted save hota hai.")
                 settingRow(list, "To on clipboard history", "ON") {
                     prefs.clipboardHistory = true
-                    captureClip()
                     updateClipListener()
                     render()
                 }
@@ -1171,6 +1545,83 @@ class NexkeyIme : InputMethodService() {
             KeySpec("space", 4f, KeyType.SPACE),
             KeySpec("⌫", 2f, KeyType.DELETE)))
     }
+
+    /**
+     * Creates a bounded, vertically scrollable content area and returns its inner
+     * column. The ScrollView is attached to [parent] here; callers add rows to
+     * the returned column.
+     */
+    private fun panel(parent: LinearLayout, height: Int): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+            addView(content, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        parent.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            height.coerceAtLeast(dp(1))
+        ))
+        return content
+    }
+
+    private fun note(parent: LinearLayout, message: String) {
+        val view = text(message, 13f, theme.muted).apply {
+            isSingleLine = false
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = rounded(theme.key)
+        }
+        parent.addView(view, spaced(dp(46)))
+    }
+
+    private fun settingRow(
+        parent: LinearLayout,
+        title: String,
+        value: String,
+        action: () -> Unit
+    ) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(theme.key)
+            setPadding(dp(12), 0, dp(12), 0)
+            setOnClickListener {
+                feedback(it)
+                action()
+            }
+        }
+        val label = text(title, 13f, theme.text).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            isSingleLine = false
+        }
+        val button = text(value, 12f, theme.accent).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), 0, dp(10), 0)
+        }
+        row.addView(label, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f
+        ))
+        row.addView(button, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.MATCH_PARENT
+        ))
+        parent.addView(row, spaced(dp(46)))
+    }
+
+    private fun spaced(height: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            height
+        ).apply {
+            setMargins(0, dp(2), 0, dp(2))
+        }
 
     private fun clipRow(parent: LinearLayout, entry: ClipEntry) {
         val row = LinearLayout(this).apply {
@@ -1217,89 +1668,312 @@ class NexkeyIme : InputMethodService() {
     private fun renderSettings(parent: LinearLayout) {
         val list = panel(parent, keysHeight())
         fun onOff(value: Boolean) = if (value) "ON" else "OFF"
-        fun row(title: String, value: String, action: () -> Unit) =
-            settingRow(list, title, value) {
-                action()
+        fun refresh() {
+            render()
+        }
+
+        // Top action strip: Back on left, destructive clear actions on right
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val backBtn = text("← Back", 13f, theme.text).apply {
+            background = rounded(theme.special)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnClickListener {
+                feedback(it)
+                currentLayout = Layout.LETTERS
+                refresh()
+            }
+        }
+        val clearLearnedBtn = text("Clear Words", 11f, theme.accent).apply {
+            background = rounded(theme.key)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), 0, dp(8), 0)
+            setOnClickListener {
+                feedback(it)
+                prefs.deleteLearned()
+                syncLearningSettings()
+                refresh()
+            }
+        }
+        val clearClipsBtn = text("Clear Clips", 11f, theme.accent).apply {
+            background = rounded(theme.key)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), 0, dp(8), 0)
+            setOnClickListener {
+                feedback(it)
+                clips.clear()
+                refresh()
+            }
+        }
+        header.addView(backBtn, LinearLayout.LayoutParams(0, dp(38), 1.3f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
+        })
+        header.addView(clearLearnedBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
+        })
+        header.addView(clearClipsBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
+        })
+        list.addView(header)
+
+        data class SettingItem(val title: String, val value: String, val action: () -> Unit)
+
+        val items = listOf(
+            SettingItem("Theme", theme.name) {
+                prefs.themeIndex = if (prefs.themeIndex >= KeyboardPrefs.IMPORTED_THEME_BASE) {
+                    0
+                } else {
+                    (prefs.themeIndex + 1) % KeyboardThemes.all.size
+                }
+            },
+            SettingItem("Theme packs", "OPEN APP") {
+                openThemePacks()
+            },
+            SettingItem("Key size", listOf("Small", "Medium", "Large")[prefs.keySize]) {
+                prefs.keySize = (prefs.keySize + 1) % 3
+            },
+            SettingItem("Resize", "${prefs.keyScale}%") {
+                resizing = true
+                currentLayout = Layout.LETTERS
+            },
+            SettingItem("Number row", onOff(prefs.numberRow)) {
+                prefs.numberRow = !prefs.numberRow
+            },
+            SettingItem("Suggestions", onOff(prefs.suggestions)) {
+                prefs.suggestions = !prefs.suggestions
+            },
+            SettingItem("Autocorrect", onOff(prefs.autocorrect)) {
+                prefs.autocorrect = !prefs.autocorrect
+            },
+            SettingItem("Glide typing", onOff(prefs.glideTyping)) {
+                prefs.glideTyping = !prefs.glideTyping
+            },
+            SettingItem("Vibration", onOff(prefs.haptics)) {
+                prefs.haptics = !prefs.haptics
+            },
+            SettingItem("Key sound", onOff(prefs.sound)) {
+                prefs.sound = !prefs.sound
+            },
+            SettingItem("Learning", onOff(prefs.personalization)) {
+                prefs.personalization = !prefs.personalization
+                syncLearningSettings()
+            },
+            SettingItem("Clipboard", onOff(prefs.clipboardHistory)) {
+                prefs.clipboardHistory = !prefs.clipboardHistory
+                if (!prefs.clipboardHistory) {
+                    clips.forget()
+                    clearClipboardPreviewNow()
+                }
+                updateClipListener()
+            }
+        )
+
+        items.chunked(2).forEach { pair ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            pair.forEach { item ->
+                row.addView(
+                    settingGridCard(item.title, item.value) {
+                        item.action()
+                        refresh()
+                    },
+                    LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        setMargins(dp(3), dp(3), dp(3), dp(3))
+                    }
+                )
+            }
+            if (pair.size == 1) {
+                row.addView(View(this), LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
+                })
+            }
+            list.addView(row)
+        }
+    }
+
+    // --------------------------------------------------
+    // Custom keyboard theme editor
+    // --------------------------------------------------
+
+    private data class ThemeColorPart(val key: String, val title: String)
+
+    private val themeColorParts = listOf(
+        ThemeColorPart("background", "Keyboard background"),
+        ThemeColorPart("key", "Normal keys"),
+        ThemeColorPart("special", "Special keys"),
+        ThemeColorPart("text", "Key text"),
+        ThemeColorPart("muted", "Muted text"),
+        ThemeColorPart("accent", "Accent / enter key"),
+        ThemeColorPart("onAccent", "Text on accent key")
+    )
+
+    private val themePalette = intArrayOf(
+        0xFF0F0E17.toInt(), 0xFF25232F.toInt(), 0xFF000000.toInt(),
+        0xFF263238.toInt(), 0xFF08151F.toInt(), 0xFF1C1014.toInt(),
+        0xFFFFFFFF.toInt(), 0xFFF5F3FF.toInt(), 0xFFE9EBF1.toInt(),
+        0xFF9B7BFF.toInt(), 0xFF5B4BD6.toInt(), 0xFF4CC9F0.toInt(),
+        0xFF7CF2C6.toInt(), 0xFFFF8A65.toInt(), 0xFFFFD166.toInt(),
+        0xFFEF476F.toInt(), 0xFF06D6A0.toInt(), 0xFF86A8BD.toInt()
+    )
+
+    private fun renderThemeEditor(parent: LinearLayout) {
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+            addView(list, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ))
+            viewTreeObserver.addOnScrollChangedListener {
+                themeEditorScrollY = scrollY
+            }
+        }
+        parent.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            keysHeight().coerceAtLeast(dp(1))
+        ))
+        val savedY = themeEditorScrollY
+        scroll.post { scroll.scrollTo(0, savedY) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val back = text("← Settings", 13f, theme.text).apply {
+            background = rounded(theme.special)
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnClickListener {
+                feedback(it)
+                themeEditorScrollY = 0
+                currentLayout = Layout.SETTINGS
                 render()
             }
+        }
+        val reset = text("Reset colors", 12f, theme.accent).apply {
+            background = rounded(theme.key)
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnClickListener {
+                feedback(it)
+                prefs.resetCustomThemeColors()
+                prefs.themeIndex = KeyboardThemes.customIndex
+                render()
+            }
+        }
+        header.addView(back, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
+        })
+        header.addView(reset, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
+        })
+        list.addView(header)
 
-        row("← Keyboard par wapas", "") { currentLayout = Layout.LETTERS }
-        row("Theme", theme.name) {
-            prefs.themeIndex = (prefs.themeIndex + 1) % KeyboardThemes.all.size
+        note(list, "Choose a color for each keyboard part. Changes apply immediately.")
+
+        themeColorParts.forEach { part ->
+            val current = prefs.customThemeColor(part.key)
+            val heading = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val label = text(part.title, 12f, theme.text).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            }
+            val hex = "#" + Integer.toHexString(current).uppercase().padStart(8, '0')
+            val value = text(hex, 10.5f, theme.accent).apply {
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            heading.addView(label, LinearLayout.LayoutParams(0, dp(30), 1f))
+            heading.addView(value, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)
+            ))
+            list.addView(heading)
+
+            val swatches = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            themePalette.forEach { color ->
+                val selected = color == current
+                val swatch = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(color)
+                        setStroke(
+                            dp(if (selected) 3 else 1),
+                            if (selected) theme.accent else theme.muted
+                        )
+                        cornerRadius = dp(8).toFloat()
+                    }
+                    contentDescription = "Choose ${part.title} color"
+                    setOnClickListener {
+                        feedback(it)
+                        prefs.setCustomThemeColor(part.key, color)
+                        render()
+                    }
+                }
+                swatches.addView(swatch, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                })
+            }
+
+            val horizontal = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(swatches, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                ))
+            }
+            list.addView(horizontal, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+            ))
         }
-        row("Key size", listOf("Small", "Medium", "Large")[prefs.keySize]) {
-            prefs.keySize = (prefs.keySize + 1) % 3
-        }
-        row("Keyboard resize", "${prefs.keyScale}%") {
-            resizing = true
-            currentLayout = Layout.LETTERS
-        }
-        row("Number row", onOff(prefs.numberRow)) { prefs.numberRow = !prefs.numberRow }
-        row("Suggestions", onOff(prefs.suggestions)) { prefs.suggestions = !prefs.suggestions }
-        row("Auto-correction", onOff(prefs.autocorrect)) {
-            prefs.autocorrect = !prefs.autocorrect
-        }
-        row("Glide typing", onOff(prefs.glideTyping)) {
-            prefs.glideTyping = !prefs.glideTyping
-        }
-        row("Vibration", onOff(prefs.haptics)) { prefs.haptics = !prefs.haptics }
-        row("Key sound", onOff(prefs.sound)) { prefs.sound = !prefs.sound }
-        row("Personalized learning", onOff(prefs.personalization)) {
-            prefs.personalization = !prefs.personalization
-            syncLearningSettings()
-        }
-        row("Clipboard history", onOff(prefs.clipboardHistory)) {
-            prefs.clipboardHistory = !prefs.clipboardHistory
-            if (!prefs.clipboardHistory) clips.forget()
-            updateClipListener()
-        }
-        row("Learned words delete karo", "CLEAR") {
-            prefs.deleteLearned()
-            syncLearningSettings()
-        }
-        row("Clipboard delete karo", "CLEAR") { clips.clear() }
     }
 
-    private fun panel(parent: LinearLayout, height: Int): LinearLayout {
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this)
-        scroll.addView(list)
-        parent.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, height))
-        return list
+    private fun openThemePacks() {
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (error: Exception) {
+            Log.e("NEXKEY", "Could not open theme packs", error)
+        }
     }
 
-    private fun note(parent: LinearLayout, message: String) {
-        val view = text(message, 13f, theme.muted)
-        view.isSingleLine = false
-        view.setPadding(dp(18), dp(14), dp(18), dp(14))
-        parent.addView(view)
-    }
-
-    private fun settingRow(
-        parent: LinearLayout, title: String, value: String, action: () -> Unit
-    ) {
-        val row = LinearLayout(this).apply {
+    private fun settingGridCard(
+        title: String, value: String, action: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(theme.key)
-            setPadding(dp(14), 0, dp(14), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             setOnClickListener {
                 feedback(it)
                 action()
             }
         }
-        val name = text(title, 14f, theme.text)
-        name.gravity = Gravity.CENTER_VERTICAL
-        row.addView(name, LinearLayout.LayoutParams(0, dp(46), 1f))
-        val state = text(value, 12f, theme.accent)
-        state.typeface = Typeface.DEFAULT_BOLD
-        row.addView(state)
-        parent.addView(row, spaced(dp(46)))
+        val name = text(title, 12.5f, theme.text).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val state = text(value, 11.5f, theme.accent).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        card.addView(name, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        card.addView(state, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT
+        ).apply { leftMargin = dp(6) })
+        return card
     }
-
-    private fun spaced(height: Int) = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT, height
-    ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
 
     // --------------------------------------------------
     // Utilities
