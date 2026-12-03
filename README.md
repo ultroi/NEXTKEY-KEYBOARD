@@ -1,6 +1,6 @@
 ﻿<div align="center">
 
-<img src="nexkey_logo.png" alt="NEXKEY Logo" width="110" />
+<img src="assets/nexkey_logo.png" alt="NEXKEY Logo" width="110" />
 
 <h1>NEXKEY</h1>
 
